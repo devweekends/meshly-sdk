@@ -102,6 +102,20 @@ describe("Edorax labs", () => {
     fake.execCalls.length = 0;
     await runSteps(client, session.id, lab.steps, { mistakes: false });
     assert.equal(fake.execCalls.length, 1);
+
+    // Calls with time for one run each, as when every check is slow: every
+    // check still runs, in order, and the answer is the same.
+    fake.execCalls.length = 0;
+    fake.runsPerCall = 1;
+    try {
+      assert.deepEqual(await runSteps(client, session.id, lab.steps), results);
+    } finally {
+      fake.runsPerCall = Infinity;
+    }
+    assert.deepEqual(
+      fake.execCalls.map((call) => call.length),
+      [4, 3, 2, 1, 1],
+    );
   });
 
   it("serves hosted labs only to the learner who started them", async () => {

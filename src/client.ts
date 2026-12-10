@@ -1,4 +1,5 @@
 import { LabsError, errorFromResponse } from "./errors.ts";
+import { LIMITS } from "./types.ts";
 import type {
   ExecResult,
   ExecRun,
@@ -139,6 +140,33 @@ export class LabsClient {
       throw new LabsError("The Labs API answered a different number of results than runs", 200, "internal");
     }
     return data.results;
+  }
+
+  /**
+   * Runs any number of scripts and answers one result per run, in order: in
+   * calls of at most 64 runs, and again in a new call for the runs a call had
+   * no time left to start (not_run). A call answers within 25 seconds and runs
+   * its scripts one at a time, so slow checks would otherwise leave the
+   * checks after them no time to run. No result it answers is not_run.
+   */
+  async execAll(id: string, runs: ExecRun[]): Promise<ExecResult[]> {
+    const results: ExecResult[] = new Array(runs.length);
+    let waiting = runs.map((_, i) => i);
+    while (waiting.length > 0) {
+      const batch = waiting.slice(0, LIMITS.execRuns);
+      const got = await this.exec(id, batch.map((i) => runs[i] as ExecRun));
+      const again: number[] = [];
+      got.forEach((result, j) => {
+        const i = batch[j] as number;
+        if (result.not_run) again.push(i);
+        else results[i] = result;
+      });
+      if (again.length === batch.length) {
+        throw new LabsError("The Labs API ran none of the runs it was sent", 200, "internal");
+      }
+      waiting = [...again, ...waiting.slice(batch.length)];
+    }
+    return results;
   }
 
   /** A single-use terminal address for the browser, valid for 60 seconds. */

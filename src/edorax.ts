@@ -187,14 +187,9 @@ export function checkLab(lab: EdoraxLab): string[] {
   return problems;
 }
 
-/** Runs many scripts through exec, in batches the API accepts. True for each run that exited 0 in time. */
+/** Runs many scripts through exec (LabsClient.execAll). True for each run that exited 0 in time. */
 async function runAll(client: LabsClient, sessionId: string, runs: ExecRun[]): Promise<boolean[]> {
-  const passed: boolean[] = [];
-  for (let i = 0; i < runs.length; i += LIMITS.execRuns) {
-    const results = await client.exec(sessionId, runs.slice(i, i + LIMITS.execRuns));
-    for (const result of results) passed.push(result.exit_code === 0 && !result.timed_out);
-  }
-  return passed;
+  return (await client.execAll(sessionId, runs)).map((result) => result.exit_code === 0 && !result.timed_out);
 }
 
 /**

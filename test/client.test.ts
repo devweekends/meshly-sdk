@@ -83,6 +83,30 @@ describe("LabsClient", () => {
     await client.deleteSession(session.id);
   });
 
+  it("sends again, in order, the runs a call had no time left to start", async () => {
+    const { session } = await client.createSession(request("u-budget"));
+    await client.waitUntilReady(session.id, { intervalMs: 100 });
+    const before = fake.execCalls.length;
+    fake.runsPerCall = 2;
+    try {
+      const scripts = ["true", "false", "true", "true", "false"];
+      const results = await client.execAll(session.id, scripts.map((script) => ({ script })));
+      assert.deepEqual(
+        results.map((r) => r.exit_code),
+        [0, 1, 0, 0, 1],
+      );
+      assert.ok(results.every((r) => !r.not_run));
+      assert.deepEqual(
+        fake.execCalls.slice(before).map((call) => call.length),
+        [5, 3, 1],
+      );
+      fake.runsPerCall = 0;
+      await assert.rejects(client.execAll(session.id, [{ script: "true" }]), isLabsError(200, "internal"));
+    } finally {
+      fake.runsPerCall = Infinity;
+    }
+  });
+
   it("gives a terminal address with a ticket", async () => {
     const { session } = await client.createSession(request("u-term"));
     await client.waitUntilReady(session.id, { intervalMs: 100 });

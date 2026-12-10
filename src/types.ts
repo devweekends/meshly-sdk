@@ -82,12 +82,18 @@ export interface ExecRun {
 }
 
 export interface ExecResult {
-  /** -1 when the run timed out or could not start. */
+  /** -1 when the run timed out, could not start or did not run. */
   exit_code: number;
   timed_out: boolean;
   /** Standard output and error together, at most 4096 bytes (the end is kept). */
   output: string;
   duration_ms: number;
+  /**
+   * Set when the call had too little of its 25 seconds left to start this run
+   * with its whole time limit: it did not run, nor did any run after it. Send
+   * them again in a new call (LabsClient.execAll does).
+   */
+  not_run?: boolean;
 }
 
 export interface TerminalRequest {

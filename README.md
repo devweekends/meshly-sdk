@@ -72,14 +72,14 @@ Lab files run as they are: `toSessionRequest(lab)` turns one into a session. Eve
 
 - one machine (it starts from a snapshot of the lab after its setup, in about half a second);
 - up to five machines on a private network of their own, each reachable by its name (Ansible and networking labs);
-- `vm: true` labs (Docker, Kubernetes): every lab machine is a VM already, so `edorax-labvm` becomes a plain image with Docker's engine, started before the setup; the container images such labs use are loaded beforehand, since labs have no network;
+- `vm: true` labs (Docker, systemd and storage labs): every lab machine is a VM already, so `edorax-labvm` becomes an Ubuntu image with systemd, LVM, Docker's engine (with compose and buildx) and the tools those labs use, booting its own systemd as Edorax's lab VM does; the container images Docker labs use are loaded before the setup, since labs have no network;
 - firewall labs, with iptables or nftables (with the lab kernel from `scripts/labs-kernel`).
 
 `checkLab(lab)` lists what would stop Community Cloud from running a lab (at most 5 machines, memory, CPUs, processes, capabilities, pinned images, script sizes). It is empty when the lab can run. The limits follow Edorax's own (`SHELL_MACHINE_LIMITS`).
 
 ## Verifying labs
 
-`verifyLab(client, lab)` runs one lab end to end, the way Edorax's `pnpm labs:verify` does for the browser: the lab starts (its setup runs), and for each step its checks must fail before the step's solution and pass after it. In a lab with more machines, a solution line ending in `# run on NAME` runs on that machine. Edorax's own script can call it for every lab it loads:
+`verifyLab(client, lab)` runs one lab end to end, the way Edorax's `pnpm labs:verify` does for the browser: the lab starts (its setup runs), and for each step its checks must fail before the step's solution and pass after it. In a lab with more machines, a solution line ending in `# run on NAME` runs on that machine. A solution runs in the background on its machine and the verifier asks every second whether it has finished (up to 10 minutes): one exec call answers within about 25 seconds, and a `docker build` on a slow host takes longer. A check that fails right after a solution is asked again four times, 2.5 s apart (`recheckMs`), as a learner who checks a moment later would: a service the solution restarted may still be starting on a slow host. Then the lab is stopped and started again, and a check that passed before the stop and fails after it comes back as a warning: the learner's files must outlive a restart, but what lives only in memory (a cgroup made by hand, a process started by hand) is lost by any machine's restart, Edorax's own VM included. `strictRestart: true` makes those problems instead, to look for machines that lose files; `restart: false` skips the restart. A listed mistake that fires on a solved machine comes back as a warning too (`mistakes: false` skips asking). Edorax's own script can call it for every lab it loads:
 
 ```ts
 import { LabsClient, verifyLab } from "@community-cloud/labs";
@@ -91,7 +91,15 @@ for (const lab of labs) {
 }
 ```
 
-`examples/verify-labs.mjs` does the same for lab files in JSON. When converting YAML, use a YAML 1.2 reader (js-yaml): YAML 1.1 readers turn the key `on` into `true`.
+`examples/verify-labs.mjs` does the same for lab files in JSON, one lab at a time, and can run a whole catalog: convert Edorax-core's `labs/shell` with `scripts/labs-yaml-to-json.py` (it turns the key `on` back from the `true` YAML 1.1 readers make of it, and writes `index.json`, the app's order), then give it the folder:
+
+```bash
+python3 -I scripts/labs-yaml-to-json.py ~/Edorax-core/labs/shell /tmp/edorax-labs
+cd sdk/labs-js && npm run build
+LABS_KEY=cck_... node examples/verify-labs.mjs --out /tmp/results.json /tmp/edorax-labs
+```
+
+`--topic` and `--only` choose labs, `--from SLUG` goes on after a stop, `--strict-restart` fails a lab over a check a restart undid, and `--no-restart` and `--no-mistakes` make a run shorter. Stopped with Ctrl-C, it deletes the session it was in. The lab files are Edorax's content: keep them out of this repository.
 
 ## The terminal
 

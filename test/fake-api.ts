@@ -13,11 +13,16 @@ export interface FakeOptions {
   pollsToReady?: number;
   /** The answer for one exec run. Default: exit 0 for the script "true", else 1. */
   exec?: (run: ExecRun) => Partial<ExecResult>;
+  /** Called when a stopped session is started again (its machines boot from their disks). */
+  onStart?: (sessionId: string) => void;
+  /** How many starts after a stop are answered 503, as while the lab machine is still stopping. Default 0. */
+  startRefusals?: number;
 }
 
 interface Stored {
   session: Session;
   polls: number;
+  refusals?: number;
 }
 
 export interface Fake {
@@ -28,6 +33,11 @@ export interface Fake {
   execCalls: ExecRun[][];
   /** Terminal resizes received, in order. */
   resizes: { cols: number; rows: number }[];
+  /**
+   * How many runs an exec call runs before the rest come back not_run, as when
+   * the call's 25 seconds run out (Infinity: all of them, the default).
+   */
+  runsPerCall: number;
   /** The next `times` requests whose path matches answer `status`. */
   failNext(path: RegExp, status: number, times: number, retryAfter?: number): void;
   close(): Promise<void>;
@@ -44,6 +54,25 @@ export async function startFake(options: FakeOptions = {}): Promise<Fake> {
   const key = options.key ?? "cck_test";
   const pollsToReady = options.pollsToReady ?? 3;
   const execAnswer = options.exec ?? ((run: ExecRun) => ({ exit_code: run.script === "true" ? 0 : 1 }));
+  // The verifier runs solutions in the background and asks for their end
+  // (verify.ts, runSolution): the fake runs the decoded script at once and
+  // keeps its result for the asking.
+  const finished = new Map<string, Partial<ExecResult>>();
+  const background = (run: ExecRun): Partial<ExecResult> => {
+    const start = /^echo '([A-Za-z0-9+/=]*)' \| base64 -d > (\S+)\.sh && /.exec(run.script);
+    if (start?.[1] !== undefined && start[2]) {
+      const script = new TextDecoder().decode(Uint8Array.from(atob(start[1]), (c) => c.charCodeAt(0)));
+      finished.set(start[2], execAnswer({ ...run, script }));
+      return { exit_code: 0 };
+    }
+    const ask = /^cat (\S+)\.rc 2>\/dev\/null/.exec(run.script);
+    if (ask?.[1]) {
+      const r = finished.get(ask[1]);
+      return r ? { exit_code: 0, output: `${r.exit_code ?? 1}\n${r.output ?? ""}` } : { exit_code: 1 };
+    }
+    if (/^rm -f \/tmp\/\.cc-verify-/.test(run.script)) return { exit_code: 0 };
+    return execAnswer(run);
+  };
   const sessions = new Map<string, Stored>();
   const idempotency = new Map<string, { body: string; status: number; response: Session }>();
   const tickets = new Map<string, { session: string; used: boolean }>();
@@ -51,6 +80,21 @@ export async function startFake(options: FakeOptions = {}): Promise<Fake> {
   const execCalls: ExecRun[][] = [];
   const resizes: { cols: number; rows: number }[] = [];
   let base = "";
+  const fake: Fake = {
+    url: "",
+    sessions,
+    execCalls,
+    resizes,
+    runsPerCall: Infinity,
+    failNext(path, status, times, retryAfter) {
+      failures.push({ path, status, times, retryAfter });
+    },
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
 
   const send = (res: ServerResponse, status: number, body?: unknown, headers: Record<string, string> = {}) => {
     res.writeHead(status, { "content-type": "application/json", ...headers });
@@ -142,13 +186,36 @@ export async function startFake(options: FakeOptions = {}): Promise<Fake> {
       res.writeHead(204);
       return res.end();
     }
+    if (req.method === "POST" && action === "stop") {
+      if (!live(session)) return fail(res, 410, "gone", `The lab session is ${session.state}`);
+      session.state = "stopped";
+      session.machines = session.machines.map((m) => ({ ...m, state: "stopped" }));
+      stored.refusals = options.startRefusals ?? 0;
+      return send(res, 200, session);
+    }
+    if (req.method === "POST" && action === "start") {
+      if (session.state !== "stopped") return fail(res, 409, "not_ready", `The lab session is ${session.state}`);
+      if ((stored.refusals ?? 0) > 0) {
+        stored.refusals = (stored.refusals ?? 0) - 1;
+        res.setHeader("retry-after", "0");
+        return fail(res, 503, "not_ready", "the lab's machines are still stopping");
+      }
+      session.state = "starting";
+      stored.polls = 0;
+      options.onStart?.(session.id);
+      return send(res, 200, session);
+    }
     if (req.method === "POST" && (action === "exec" || action === "terminals")) {
       if (!live(session)) return fail(res, 410, "gone", `The lab session is ${session.state}`);
       if (session.state !== "ready") return fail(res, 409, "not_ready", `The lab session is ${session.state}`);
       if (action === "exec") {
         const runs = (JSON.parse(body) as { runs: ExecRun[] }).runs;
         execCalls.push(runs);
-        const results: ExecResult[] = runs.map((run) => ({ exit_code: 1, timed_out: false, output: "", duration_ms: 1, ...execAnswer(run) }));
+        const results: ExecResult[] = runs.map((run, i) =>
+          i < fake.runsPerCall
+            ? { exit_code: 1, timed_out: false, output: "", duration_ms: 1, ...background(run) }
+            : { exit_code: -1, timed_out: false, output: "not run", duration_ms: 0, not_run: true },
+        );
         return send(res, 200, { results });
       }
       const ticket = randomBytes(16).toString("hex");
@@ -222,18 +289,6 @@ export async function startFake(options: FakeOptions = {}): Promise<Fake> {
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  return {
-    url: `${base}/labs/v1`,
-    sessions,
-    execCalls,
-    resizes,
-    failNext(path, status, times, retryAfter) {
-      failures.push({ path, status, times, retryAfter });
-    },
-    close: () =>
-      new Promise<void>((resolve) => {
-        server.closeAllConnections();
-        server.close(() => resolve());
-      }),
-  };
+  fake.url = `${base}/labs/v1`;
+  return fake;
 }
