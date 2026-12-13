@@ -293,7 +293,10 @@ export class HostedLabs {
     this.#exclusive = options.oneLabPerLearner !== false;
   }
 
-  /** Starts the learner's session of this lab, or answers the live one. */
+  /**
+   * Starts the learner's session of this lab, or answers the live one. A live session its idle
+   * limit stopped is started again: its machines kept their disks, so the learner's work is there.
+   */
   async start(learner: string, slug: string, options: { idempotencyKey?: string } = {}): Promise<SessionView> {
     const lab = await this.#lab(slug);
     const problems = checkLab(lab);
@@ -301,6 +304,7 @@ export class HostedLabs {
     const version = this.#versionOf?.(lab);
     const request = toSessionRequest(lab, { learner, exclusive: this.#exclusive, ...(version ? { version } : {}) });
     const { session } = await this.#client.createSession(request, options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {});
+    if (session.state === "stopped") return sessionView(await this.#client.startSession(session.id));
     return sessionView(session);
   }
 

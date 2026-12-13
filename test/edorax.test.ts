@@ -148,6 +148,21 @@ describe("Edorax labs", () => {
     assert.equal(fake.sessions.get(view.id)?.session.state, "ended");
   });
 
+  it("starts a session its idle limit stopped again when the learner starts the lab", async () => {
+    const alone: EdoraxLab = {
+      ...lab,
+      machines: [],
+      steps: lab.steps.map((s) => ({ ...s, checks: s.checks?.filter((c) => !c.on), mistakes: s.mistakes?.filter((m) => !m.on) })),
+    };
+    const hosted = new HostedLabs({ client, findLab: (slug) => (slug === lab.slug ? alone : null) });
+    const first = await hosted.start("u-idle", lab.slug);
+    await client.stopSession(first.id); // what the idle limit does: the machines stop, their disks stay
+    assert.equal(fake.sessions.get(first.id)?.session.state, "stopped");
+    const again = await hosted.start("u-idle", lab.slug);
+    assert.equal(again.id, first.id);
+    assert.equal(again.state, "starting");
+  });
+
   it("gives a learner one lab at a time unless told otherwise", async () => {
     const alone: EdoraxLab = {
       ...lab,
