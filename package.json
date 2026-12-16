@@ -1,10 +1,14 @@
 {
   "name": "@community-cloud/labs",
   "version": "0.1.0",
-  "description": "Client for Community Cloud's Labs API (contracts/labs-api.yaml), with helpers for Edorax's shell labs",
+  "description": "Client for Meshly's Labs API (contracts/labs-api.yaml in meshly-control-plane), with helpers for Edorax's shell labs",
   "private": true,
-  "license": "UNLICENSED",
+  "license": "MIT",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/devweekends/meshly-sdk.git"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

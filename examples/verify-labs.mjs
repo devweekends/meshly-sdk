@@ -6,7 +6,8 @@
 //
 // Lab files are JSON (this package reads no YAML): convert Edorax-core's
 // labs/shell with scripts/labs-yaml-to-json.py, and give the folder it wrote
-// to run the labs in the app's order (its index.json). From sdk/labs-js, after
+// to run the labs in the app's order (its index.json). From this repository's
+// root, after
 // npm run build:
 //
 //   LABS_KEY=cck_... node examples/verify-labs.mjs [options] FOLDER|LAB.json ...

@@ -1,6 +1,6 @@
 // The terminal WebSocket's frames: one type byte, then the payload. The same
 // frames as the dashboard's VPS terminal (proto.TermData, TermResize, TermExit
-// in internal/proto/proto.go).
+// in meshly-control-plane's pkg/proto/proto.go).
 
 /** Bytes typed (browser to machine) or printed (machine to browser). */
 export const TERM_DATA = 0;

@@ -1,6 +1,6 @@
 # @community-cloud/labs
 
-A client for Community Cloud's Labs API ([`contracts/labs-api.yaml`](../../contracts/labs-api.yaml)), with helpers for Edorax's shell labs.
+A client for Meshly's Labs API ([`contracts/labs-api.yaml`](https://github.com/devweekends/meshly-control-plane/blob/main/contracts/labs-api.yaml) in meshly-control-plane), with helpers for Edorax's shell labs.
 
 **Status: draft.** The package's tests run against a fake of the contract (`test/fake-api.ts`). The control plane's `/labs/v1` is built on the `feat/labs` branch and was tested end to end with Edorax running locally. Names and shapes may change when the team agrees the contract.
 
@@ -95,7 +95,7 @@ for (const lab of labs) {
 
 ```bash
 python3 -I scripts/labs-yaml-to-json.py ~/Edorax-core/labs/shell /tmp/edorax-labs
-cd sdk/labs-js && npm run build
+npm run build
 LABS_KEY=cck_... node examples/verify-labs.mjs --out /tmp/results.json /tmp/edorax-labs
 ```
 
@@ -130,3 +130,16 @@ npm run build
 ```
 
 `npm test` runs the TypeScript tests directly with Node 22.18 or newer.
+
+## Where this fits
+
+Meshly is a DevWeekends project, open source under the MIT license. Its code lives in four repositories, each with its full history:
+
+| Repository | What is in it |
+| --- | --- |
+| [meshly-control-plane](https://github.com/devweekends/meshly-control-plane) | the API (including the Labs API this SDK calls), the database, the scheduler, the VPS gateway, the contracts and the docs |
+| [meshly-agent](https://github.com/devweekends/meshly-agent) | what runs on shared machines: the agent, the `meshly` CLI and the desktop app |
+| [meshly-frontend](https://github.com/devweekends/meshly-frontend) | the dashboard and landing page |
+| [meshly-sdk](https://github.com/devweekends/meshly-sdk) (this one) | the JavaScript SDK for the Labs API |
+
+Run `bash scripts/ci-guard.sh` after every pull and before any npm command, and install with `npm ci --ignore-scripts`. The guard fails on the signs of the worm that hit Meshly's repository in October and November 2026.

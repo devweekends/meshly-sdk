@@ -1,7 +1,8 @@
 // End to end: this SDK, used as Edorax's server would use it, against a real
-// control plane and lab machine (scripts/labs-dev-up.sh starts both in a
+// control plane and lab machine (meshly-control-plane's scripts/labs-dev-up.sh
+// starts both in a
 // Linux VM with KVM and prints the service key). Build the SDK first
-// (npm run build), then, from sdk/labs-js:
+// (npm run build), then, from this repository's root:
 //
 //   node examples/try-labs.mjs "$PWD/dist" cck_...
 //

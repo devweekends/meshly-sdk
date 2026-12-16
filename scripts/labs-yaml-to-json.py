@@ -4,7 +4,7 @@
 Edorax-core keeps one YAML file per lab in labs/shell, and index.yaml lists the
 slugs in the order the app offers them. This writes OUT/<slug>.json for every
 lab file and OUT/index.json, the listed slugs in that order, which
-sdk/labs-js/examples/verify-labs.mjs follows when given the folder.
+examples/verify-labs.mjs follows when given the folder.
 
 Usage: python3 -I scripts/labs-yaml-to-json.py EDORAX_CORE/labs/shell OUT
 Needs PyYAML, as Edorax's own lab scripts do (sudo apt install python3-yaml).
