@@ -9,7 +9,7 @@ export type SandboxTemplateName = "base" | "python" | "node" | "browser";
 export type SandboxState = "starting" | "running" | "ended" | "failed";
 
 /**
- * The websites a sandbox may reach (decision 0047). A sandbox has no internet
+ * The websites a sandbox may reach (decision 0049). A sandbox has no internet
  * unless it is given some, and only on a machine whose owner allows it.
  */
 export interface SandboxInternet {
