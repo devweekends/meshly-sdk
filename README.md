@@ -146,7 +146,7 @@ try {
 
 ### The internet and the browser
 
-A sandbox reaches no network unless `internet.allow` names websites: `pypi.org` is that name only, `*.github.com` its subdomains (not `github.com` itself), and `*` every website. A filter on the machine lets it reach those names over HTTPS and HTTP, and nothing else: no IP addresses, no other ports, nothing on the machine's own network ([decision 0047](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0047-sandbox-internet.md) in meshly-control-plane). Only machines whose owner ran `meshly labs internet on` take such sandboxes; with none, `create` fails with 503 (`no_capacity`) and says so.
+A sandbox reaches no network unless `internet.allow` names websites: `pypi.org` is that name only, `*.github.com` its subdomains (not `github.com` itself), and `*` every website. A filter on the machine lets it reach those names over HTTPS and HTTP, and nothing else: no IP addresses, no other ports, nothing on the machine's own network ([decision 0049](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0049-sandbox-internet.md) in meshly-control-plane). Only machines whose owner ran `meshly labs internet on` take such sandboxes; with none, `create` fails with 503 (`no_capacity`) and says so.
 
 The `browser` template has Chromium and Playwright for Python:
 
