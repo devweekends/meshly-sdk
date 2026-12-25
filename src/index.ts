@@ -31,6 +31,7 @@ export type {
   SandboxData,
   SandboxErrorCode,
   SandboxesOptions,
+  SandboxInternet,
   SandboxState,
   SandboxTemplate,
   SandboxTemplateName,

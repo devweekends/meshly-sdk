@@ -1,0 +1,160 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import type { SandboxData } from "../src/index.ts";
+
+// A fake of the sandbox API (contracts/sandbox-api.yaml): sandboxes in memory
+// that run after a few polls, commands answered by a table, files in a map.
+// Not the real server: internal/cp/sandboxes_test.go tests that.
+
+type Files = Map<string, { bytes: Buffer; mode: string }>;
+
+export interface Fake {
+  url: string;
+  boxes: Map<string, { data: SandboxData; polls: number; files: Files }>;
+  creates: { body: Record<string, unknown>; idem: string | undefined }[];
+  execs: Record<string, unknown>[];
+  failNext: { path: RegExp; status: number; times: number }[];
+  /** Plays a command's part, as a program in the sandbox would: its answer, or undefined for the usual one. */
+  onExec?: (body: Record<string, unknown>, files: Files, sandbox: SandboxData) => { exit_code: number; stdout: string; stderr: string } | undefined;
+  close(): Promise<void>;
+}
+
+export const KEY = "sbk_test";
+
+async function body(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const c of req) chunks.push(c as Buffer);
+  return Buffer.concat(chunks);
+}
+
+function json(res: ServerResponse, status: number, v: unknown) {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(v));
+}
+
+export async function startFake(): Promise<Fake> {
+  const fake: Fake = { url: "", boxes: new Map(), creates: [], execs: [], failNext: [], close: async () => {} };
+  const byIdem = new Map<string, string>();
+  let n = 0;
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://x");
+    const p = url.pathname.replace(/^\/sandbox\/v1/, "");
+    const fail = fake.failNext.find((f) => f.times > 0 && f.path.test(p));
+    if (fail) {
+      fail.times--;
+      res.writeHead(fail.status, { "content-type": "application/json", "retry-after": "0" });
+      return res.end(JSON.stringify({ error: "busy", code: "no_capacity" }));
+    }
+    if (req.headers.authorization !== `Bearer ${KEY}`) return json(res, 401, { error: "a sandbox key is needed", code: "unauthorized" });
+    const m = p.match(/^\/sandboxes\/([^/]+)(\/.*)?$/);
+    const box = m ? fake.boxes.get(m[1] ?? "") : undefined;
+    if (m && !box) return json(res, 404, { error: "no such sandbox", code: "not_found" });
+    const live = () => box && (box.data.state === "running" || box.data.state === "starting");
+    if (req.method === "POST" && p === "/sandboxes") {
+      const b = JSON.parse((await body(req)).toString()) as Record<string, unknown>;
+      const idem = req.headers["idempotency-key"] as string | undefined;
+      fake.creates.push({ body: b, idem });
+      if (idem && byIdem.has(idem)) return json(res, 200, fake.boxes.get(byIdem.get(idem) ?? "")?.data);
+      if (b.template === "rust") return json(res, 400, { error: "template is base, python, node or browser", code: "invalid_request", field: "template" });
+      const allow = (b.internet as { allow?: string[] } | undefined)?.allow ?? [];
+      if (allow.some((a) => a.includes(" "))) return json(res, 400, { error: "internet.allow: not a website's name", code: "invalid_request", field: "internet" });
+      const browser = b.template === "browser";
+      const id = `sbx_${String(++n).padStart(20, "0")}`;
+      const data: SandboxData = {
+        id, template: String(b.template ?? "base"), image: "docker.io/library/python:3.12-slim", state: "starting",
+        progress: { step: "queued", percent: 0 }, memory_mb: Number(b.memory_mb ?? (browser ? 2048 : 512)), cpus: Number(b.cpus ?? (browser ? 2 : 1)),
+        timeout_seconds: Number(b.timeout_seconds ?? 300), created_at: new Date().toISOString(),
+        ...(allow.length ? { internet: { allow } } : {}),
+      };
+      fake.boxes.set(id, { data, polls: b.template === "broken" ? -1 : 0, files: new Map() });
+      if (idem) byIdem.set(idem, id);
+      return json(res, 201, data);
+    }
+    if (req.method === "GET" && p === "/sandboxes") return json(res, 200, { sandboxes: [...fake.boxes.values()].map((b) => b.data) });
+    if (req.method === "GET" && p === "/templates")
+      return json(res, 200, {
+        templates: [
+          { name: "python", description: "Python", image: "python:3.12-slim", memory_mb: 512, cpus: 1 },
+          { name: "browser", description: "Chromium with Playwright", image: "ubuntu:24.04", memory_mb: 2048, min_memory_mb: 1024, cpus: 2 },
+        ],
+      });
+    if (!box || !m) return json(res, 404, { error: "no such path", code: "not_found" });
+    const rest = m[2] ?? "";
+    if (req.method === "GET" && rest === "") {
+      if (box.data.state === "starting") {
+        if (box.polls < 0) Object.assign(box.data, { state: "failed", error: "its image could not be made" });
+        else if (++box.polls >= 2) Object.assign(box.data, { state: "running", expires_at: new Date(Date.now() + 300_000).toISOString() });
+        else box.data.progress = { step: "image", percent: 40, detail: "making the template" };
+      }
+      return json(res, 200, box.data);
+    }
+    if (req.method === "DELETE" && rest === "") {
+      if (live()) Object.assign(box.data, { state: "ended", end_reason: "deleted" });
+      res.writeHead(204);
+      return res.end();
+    }
+    if (!live()) return json(res, 410, { error: "the sandbox has ended", code: "gone" });
+    if (req.method === "POST" && rest === "/timeout") {
+      const b = JSON.parse((await body(req)).toString()) as { timeout_seconds: number };
+      box.data.timeout_seconds = b.timeout_seconds;
+      return json(res, 200, box.data);
+    }
+    if (req.method === "POST" && rest === "/internet") {
+      const b = JSON.parse((await body(req)).toString()) as { allow?: unknown };
+      if (!Array.isArray(b.allow) || b.allow.some((a) => typeof a !== "string" || a.includes(" ")))
+        return json(res, 400, { error: "allow: not a website's name", code: "invalid_request", field: "allow" });
+      if (b.allow.includes("conflict.example"))
+        return json(res, 409, { error: "this sandbox's machine doesn't give sandboxes the internet", code: "conflict" });
+      if (b.allow.length) box.data.internet = { allow: b.allow as string[] };
+      else delete box.data.internet;
+      return json(res, 200, box.data);
+    }
+    if (req.method === "POST" && rest === "/exec") {
+      const b = JSON.parse((await body(req)).toString()) as Record<string, unknown>;
+      fake.execs.push(b);
+      if (b.command === "missing") return json(res, 500, { error: "exec: no such program", code: "failed" });
+      const played = fake.onExec?.(b, box.files, box.data);
+      if (played) return json(res, 200, { ...played, timed_out: false, duration_ms: 900 });
+      if (url.searchParams.get("stream") === "1") {
+        res.writeHead(200, { "content-type": "application/x-ndjson" });
+        res.write(JSON.stringify({ type: "stdout", data: "one\n" }) + "\n");
+        await new Promise((r) => setTimeout(r, 20));
+        // A line split across writes, as a slow network may deliver it.
+        const line = JSON.stringify({ type: "stderr", data: "warn ünïcode\n" }) + "\n";
+        res.write(line.slice(0, 10));
+        await new Promise((r) => setTimeout(r, 20));
+        res.write(line.slice(10));
+        res.write(JSON.stringify({ type: "keepalive" }) + "\n");
+        res.write(JSON.stringify({ type: "stdout", data: "two\n" }) + "\n");
+        return res.end(JSON.stringify({ type: "exit", exit_code: 2, timed_out: false, duration_ms: 41 }) + "\n");
+      }
+      // Keepalive spaces first, as the real API sends during a long command.
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write("  ");
+      return res.end(JSON.stringify({ exit_code: b.stdin ? 0 : 3, stdout: String(b.stdin ?? "out\n"), stderr: "", timed_out: false, duration_ms: 7 }));
+    }
+    if (rest === "/files" || rest === "/files/list") {
+      let path = url.searchParams.get("path") ?? "/work";
+      if (!path.startsWith("/")) path = `/work/${path}`;
+      if (req.method === "PUT") {
+        box.files.set(path, { bytes: await body(req), mode: url.searchParams.get("mode") ?? "644" });
+        res.writeHead(204);
+        return res.end();
+      }
+      if (rest === "/files/list") {
+        const entries = [...box.files.entries()].filter(([f]) => f.startsWith(path + "/"))
+          .map(([f, v]) => ({ name: f.slice(path.length + 1), path: f, type: "file", size: v.bytes.length, mode: v.mode, modified_at: "2026-12-25T00:00:00Z" }));
+        return json(res, 200, { path, entries, truncated: false });
+      }
+      const f = box.files.get(path);
+      if (!f) return json(res, 404, { error: "no such file", code: "not_found" });
+      res.writeHead(200, { "content-type": "application/octet-stream", "content-length": f.bytes.length });
+      return res.end(f.bytes);
+    }
+    return json(res, 404, { error: "no such path", code: "not_found" });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  fake.url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/sandbox/v1`;
+  fake.close = () => new Promise((r) => server.close(() => r()));
+  return fake;
+}
