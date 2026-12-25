@@ -4,9 +4,22 @@
 // commands, moves files in and out, and ends them.
 
 /** A built-in template's name, or any image for a custom one. */
-export type SandboxTemplateName = "base" | "python" | "node";
+export type SandboxTemplateName = "base" | "python" | "node" | "browser";
 
 export type SandboxState = "starting" | "running" | "ended" | "failed";
+
+/**
+ * The websites a sandbox may reach (decision 0047). A sandbox has no internet
+ * unless it is given some, and only on a machine whose owner allows it.
+ */
+export interface SandboxInternet {
+  /**
+   * Websites by name: "pypi.org" is that name only, "*.github.com" its
+   * subdomains (not github.com itself), and "*" every website. At most 100;
+   * no IP addresses or URLs. Empty: no internet.
+   */
+  allow: string[];
+}
 
 /** A sandbox as the API shows it. */
 export interface SandboxData {
@@ -29,6 +42,8 @@ export interface SandboxData {
   /** A failed sandbox: why. */
   error?: string;
   metadata?: Record<string, string>;
+  /** Its internet, when it has some: the websites it may reach, and the last names it asked for that were turned away. */
+  internet?: { allow: string[]; blocked?: string[] };
 }
 
 export interface SandboxTemplate {
@@ -36,6 +51,11 @@ export interface SandboxTemplate {
   description: string;
   image: string;
   packages?: string[];
+  /** The memory and CPUs a sandbox of it gets unless it asks for others. */
+  memory_mb: number;
+  cpus: number;
+  /** The least memory it runs with (browser: 1024). */
+  min_memory_mb?: number;
 }
 
 export interface CreateSandboxRequest {
@@ -47,13 +67,15 @@ export interface CreateSandboxRequest {
   packages?: string[];
   /** A custom template: a shell script run once (with internet) when it is made. */
   build?: string;
-  /** 512 (default), 1024, 2048 or 4096. */
+  /** 512, 1024, 2048 or 4096. Default the template's: 512, and 2048 for browser (which needs 1024 or more). */
   memoryMb?: number;
-  /** 1 (default) or 2. */
+  /** 1 or 2. Default the template's: 1, and 2 for browser. */
   cpus?: number;
   /** How long it lives once running, 10 to 3600. Default 300. */
   timeoutSeconds?: number;
   metadata?: Record<string, string>;
+  /** The websites it may reach. Default none: no internet. */
+  internet?: SandboxInternet;
 }
 
 export interface SandboxesOptions {
@@ -242,6 +264,7 @@ export class Sandboxes {
     if (request.cpus !== undefined) body.cpus = request.cpus;
     if (request.timeoutSeconds !== undefined) body.timeout_seconds = request.timeoutSeconds;
     if (request.metadata !== undefined) body.metadata = request.metadata;
+    if (request.internet !== undefined) body.internet = { allow: request.internet.allow };
     const res = await this.call({
       method: "POST",
       path: "/sandboxes",
@@ -436,6 +459,23 @@ export class Sandbox {
       method: "POST",
       path: `/sandboxes/${enc(this.id)}/timeout`,
       json: { timeout_seconds: timeoutSeconds },
+      retry: "always",
+    });
+    this.data = (await res.json()) as SandboxData;
+    return this.data;
+  }
+
+  /**
+   * Changes the websites it may reach, at once: names as in
+   * SandboxInternet, "*" for every website, or an empty list to cut it off.
+   * Giving one the internet fails with conflict when its machine's owner
+   * doesn't allow it: start a new sandbox with internet instead.
+   */
+  async setInternet(allow: string[]): Promise<SandboxData> {
+    const res = await this.#api.call({
+      method: "POST",
+      path: `/sandboxes/${enc(this.id)}/internet`,
+      json: { allow },
       retry: "always",
     });
     this.data = (await res.json()) as SandboxData;
