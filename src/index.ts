@@ -1,4 +1,5 @@
 // For a learning platform's server. The browser part is "@community-cloud/labs/browser".
+// Sandboxes is the sandbox API's client: throw-away microVMs for AI agents.
 export { LabsClient } from "./client.ts";
 export type { LabsClientOptions, WaitOptions } from "./client.ts";
 export { LabsError, errorFromResponse } from "./errors.ts";
@@ -20,3 +21,17 @@ export type {
   SessionView,
   StepResult,
 } from "./edorax.ts";
+export { Sandbox, SandboxError, SandboxFiles, Sandboxes } from "./sandbox.ts";
+export type {
+  CreateOptions,
+  CreateSandboxRequest,
+  ExecOptions as SandboxExecOptions,
+  ExecResult as SandboxExecResult,
+  FileEntry,
+  SandboxData,
+  SandboxErrorCode,
+  SandboxesOptions,
+  SandboxState,
+  SandboxTemplate,
+  SandboxTemplateName,
+} from "./sandbox.ts";

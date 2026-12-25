@@ -1,6 +1,6 @@
 # @community-cloud/labs
 
-A client for Meshly's Labs API ([`contracts/labs-api.yaml`](https://github.com/devweekends/meshly-control-plane/blob/main/contracts/labs-api.yaml) in meshly-control-plane), with helpers for Edorax's shell labs.
+A client for Meshly's Labs API ([`contracts/labs-api.yaml`](https://github.com/devweekends/meshly-control-plane/blob/main/contracts/labs-api.yaml) in meshly-control-plane), with helpers for Edorax's shell labs, and for its agent sandboxes ([below](#agent-sandboxes)).
 
 **Status: draft.** The package's tests run against a fake of the contract (`test/fake-api.ts`). The control plane's `/labs/v1` is built on the `feat/labs` branch and was tested end to end with Edorax running locally. Names and shapes may change when the team agrees the contract.
 
@@ -110,6 +110,39 @@ A WebSocket with binary messages: one type byte, then the payload. The same fram
 | 0 | both | UTF-8 bytes typed or printed |
 | 1 | browser to machine | JSON `{"cols": N, "rows": N}` |
 | 3 | machine to browser | JSON `{"code": N}`; the shell ended |
+
+## Agent sandboxes
+
+`Sandboxes` is the client of the sandbox API ([`contracts/sandbox-api.yaml`](https://github.com/devweekends/meshly-control-plane/blob/main/contracts/sandbox-api.yaml) in meshly-control-plane): throw-away Linux microVMs for AI agents and scripts, with no internet. Make a sandbox key (`sbk_...`) on the dashboard's Sandboxes page, which also shows the API's address. Keep the key on your server.
+
+```ts
+import { Sandboxes, SandboxError } from "@community-cloud/labs";
+
+const sandboxes = new Sandboxes({ baseUrl: process.env.SANDBOX_URL!, key: process.env.SANDBOX_KEY! });
+
+const sb = await sandboxes.create({ template: "python", timeoutSeconds: 600 }); // waits until it runs
+try {
+  await sb.files.write("data.csv", "x,y\n1,2\n3,4\n");
+  const r = await sb.exec("python3 -c 'import pandas; print(pandas.read_csv(\"data.csv\").sum())'");
+  console.log(r.exitCode, r.stdout);
+
+  // Output as it comes, for a long command.
+  await sb.exec(["pip", "list"], { onStdout: (t) => process.stdout.write(t), onStderr: (t) => process.stderr.write(t) });
+
+  const png = await sb.files.read("out/chart.png"); // a file your code made, as a Uint8Array
+} catch (e) {
+  if (e instanceof SandboxError) console.error(e.status, e.code, e.message);
+  throw e;
+} finally {
+  await sb.kill();
+}
+```
+
+- `create` takes `template` (`base`, `python`, `node`) or a custom `image` with `packages` and `build`; `memoryMb` (512 to 4096), `cpus` (1 or 2), `timeoutSeconds` (10 to 3600, default 300) and `metadata`. It sends an idempotency key, so a create tried again after a lost connection makes one sandbox. `{ wait: false }` answers while it still starts.
+- `exec` runs a string with `bash -c`, or an array as a program and its arguments, with `cwd`, `env`, `stdin`, `timeoutSeconds` and `user`. It is never tried again on its own, since the command may already have run.
+- `files.write`, `read`, `readText` and `list`; a relative path is under `/work`.
+- `setTimeout(seconds)`, `refresh()`, `kill()`; `sandboxes.get(id)`, `list()`, `templates()`.
+- Every failure is a `SandboxError` with the HTTP `status` (0 when there was no answer), a `code` such as `no_capacity`, `no_credits` or `gone`, and the `field` at fault.
 
 ## Develop
 
