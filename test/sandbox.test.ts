@@ -1,0 +1,159 @@
+import { strict as assert } from "node:assert";
+import { after, before, describe, it } from "node:test";
+import { SandboxError, Sandboxes } from "../src/index.ts";
+import { KEY, startFake, type Fake } from "./sandbox-fake.ts";
+
+const isError = (status: number, code: string) => (e: unknown) => e instanceof SandboxError && e.status === status && e.code === code;
+
+describe("Sandboxes", () => {
+  let fake: Fake;
+  let api: Sandboxes;
+  before(async () => {
+    fake = await startFake();
+    api = new Sandboxes({ baseUrl: fake.url + "/", key: KEY, maxRetryDelayMs: 20 });
+  });
+  after(() => fake.close());
+
+  it("needs an address and a key", () => {
+    assert.throws(() => new Sandboxes({ baseUrl: "", key: KEY }));
+    assert.throws(() => new Sandboxes({ baseUrl: fake.url, key: "" }));
+  });
+
+  it("starts one and waits until it runs, reporting its progress", async () => {
+    const seen: string[] = [];
+    const sb = await api.create(
+      { template: "python", memoryMb: 1024, timeoutSeconds: 600, metadata: { user: "u1" } },
+      { onProgress: (d) => seen.push(d.progress?.step ?? "") },
+    );
+    assert.equal(sb.state, "running");
+    assert.match(sb.id, /^sbx_/);
+    assert.ok(seen.includes("queued"));
+    const last = fake.creates.at(-1);
+    assert.deepEqual(last?.body, { template: "python", memory_mb: 1024, timeout_seconds: 600, metadata: { user: "u1" } });
+    assert.ok(last?.idem && last.idem.length >= 8, "every create carries an idempotency key");
+  });
+
+  it("can answer at once, without waiting", async () => {
+    const sb = await api.create({}, { wait: false });
+    assert.equal(sb.state, "starting");
+    assert.equal((await sb.waitUntilRunning()).state, "running");
+  });
+
+  it("tries a create again after 503 with the same idempotency key, making one sandbox", async () => {
+    const before = fake.boxes.size;
+    fake.failNext.push({ path: /^\/sandboxes$/, status: 503, times: 1 });
+    const sb = await api.create({ template: "node" }, { idempotencyKey: "idem-0001-retry" });
+    assert.equal(sb.state, "running");
+    assert.equal(fake.boxes.size, before + 1);
+    const again = await api.create({ template: "node" }, { idempotencyKey: "idem-0001-retry" });
+    assert.equal(again.id, sb.id);
+  });
+
+  it("throws when it fails to start, with why", async () => {
+    await assert.rejects(api.create({ template: "broken" as "base" }), (e: unknown) => e instanceof SandboxError && /image could not be made/.test(e.message));
+  });
+
+  it("names the field the API refused", async () => {
+    await assert.rejects(api.create({ template: "rust" as "base" }), (e: unknown) => isError(400, "invalid_request")(e) && (e as SandboxError).field === "template");
+  });
+
+  it("says what credits a sandbox needs when the account is short, without trying again", async () => {
+    const creates = fake.creates.length;
+    fake.failNext.push({
+      path: /^\/sandboxes$/, status: 402, times: 1,
+      body: {
+        code: "no_credits", error: "this sandbox could cost up to 240 credits (an hour at 4 a minute), and your account has 100",
+        balance: 100, needed: 240, add_credits_url: "https://dash.example/credits",
+      },
+    });
+    await assert.rejects(api.create({ template: "python", timeoutSeconds: 3600 }), (e: unknown) => {
+      const s = e as SandboxError;
+      return isError(402, "no_credits")(e) && s.balance === 100 && s.needed === 240 && s.addCreditsUrl === "https://dash.example/credits";
+    });
+    assert.equal(fake.creates.length, creates, "a 402 is not tried again");
+  });
+
+  it("refuses a wrong key", async () => {
+    const other = new Sandboxes({ baseUrl: fake.url, key: "sbk_wrong" });
+    await assert.rejects(other.list(), isError(401, "unauthorized"));
+  });
+
+  it("runs a command and answers its output, past keepalive spaces", async () => {
+    const sb = await api.create({ template: "python" });
+    const r = await sb.exec("echo out; exit 3", { env: { A: "1" }, cwd: "/tmp", timeoutSeconds: 5 });
+    assert.deepEqual(r, { exitCode: 3, stdout: "out\n", stderr: "", stdoutTruncated: false, stderrTruncated: false, timedOut: false, durationMs: 7 });
+    assert.deepEqual(fake.execs.at(-1), { command: "echo out; exit 3", env: { A: "1" }, cwd: "/tmp", timeout_seconds: 5 });
+    const s = await sb.exec(["python3", "-c", "import sys; print(sys.stdin.read())"], { stdin: "hi" });
+    assert.equal(s.stdout, "hi");
+    assert.deepEqual(fake.execs.at(-1), { args: ["python3", "-c", "import sys; print(sys.stdin.read())"], stdin: "hi" });
+  });
+
+  it("streams output as it comes, a line split across reads included", async () => {
+    const sb = await api.create({ template: "python" });
+    const out: string[] = [];
+    const err: string[] = [];
+    const r = await sb.exec("make", { onStdout: (t) => out.push(t), onStderr: (t) => err.push(t) });
+    assert.deepEqual(out, ["one\n", "two\n"]);
+    assert.deepEqual(err, ["warn ünïcode\n"]);
+    assert.equal(r.exitCode, 2);
+    assert.equal(r.durationMs, 41);
+    assert.equal(r.error, undefined);
+  });
+
+  it("says when the program is missing", async () => {
+    const sb = await api.create({ template: "python" });
+    await assert.rejects(sb.exec("missing"), isError(500, "failed"));
+  });
+
+  it("writes, reads and lists files", async () => {
+    const sb = await api.create({ template: "python" });
+    await sb.files.write("main.py", "print(1)\n", { mode: 0o755 });
+    const bin = new Uint8Array([0, 1, 2, 255]);
+    await sb.files.write("/work/data/blob.bin", bin);
+    assert.equal(await sb.files.readText("main.py"), "print(1)\n");
+    assert.deepEqual(await sb.files.read("/work/data/blob.bin"), bin);
+    const list = await sb.files.list();
+    assert.deepEqual(list.map((e) => [e.name, e.mode]).sort(), [["data/blob.bin", "644"], ["main.py", "755"]]);
+    await assert.rejects(sb.files.read("nope.txt"), isError(404, "not_found"));
+  });
+
+  it("changes its time, and ends; then calls answer gone", async () => {
+    const sb = await api.create({ template: "python" });
+    assert.equal((await sb.setTimeout(900)).timeout_seconds, 900);
+    await sb.kill();
+    assert.equal(sb.state, "ended");
+    await sb.kill(); // ending an ended sandbox is fine
+    assert.equal((await sb.refresh()).end_reason, "deleted");
+    await assert.rejects(sb.exec("true"), isError(410, "gone"));
+    await assert.rejects((await api.get(sb.id)).waitUntilRunning(), isError(0, "gone"));
+  });
+
+  it("lists sandboxes and templates", async () => {
+    assert.ok((await api.list()).length > 0);
+    const templates = await api.templates();
+    assert.equal(templates[0]?.name, "python");
+    const browser = templates.find((t) => t.name === "browser");
+    assert.deepEqual([browser?.memory_mb, browser?.min_memory_mb, browser?.cpus], [2048, 1024, 2]);
+    await assert.rejects(api.get("sbx_none"), isError(404, "not_found"));
+  });
+
+  it("starts one with websites it may reach, and changes them while it runs", async () => {
+    const sb = await api.create({ template: "browser", internet: { allow: ["pypi.org", "*.github.com"] } });
+    assert.deepEqual(fake.creates.at(-1)?.body, { template: "browser", internet: { allow: ["pypi.org", "*.github.com"] } });
+    assert.deepEqual([sb.data.memory_mb, sb.data.cpus], [2048, 2], "the browser template's own size");
+    assert.deepEqual(sb.data.internet, { allow: ["pypi.org", "*.github.com"] });
+
+    assert.deepEqual((await sb.setInternet(["*"])).internet, { allow: ["*"] });
+    assert.deepEqual(sb.data.internet, { allow: ["*"] }, "it keeps what the API answered");
+    assert.equal((await sb.setInternet([])).internet, undefined, "an empty list cuts it off");
+    await assert.rejects(sb.setInternet(["not a name"]), (e: unknown) => isError(400, "invalid_request")(e) && (e as SandboxError).field === "allow");
+    await assert.rejects(sb.setInternet(["conflict.example"]), isError(409, "conflict"));
+    await assert.rejects(api.create({ internet: { allow: ["bad name"] } }), (e: unknown) => (e as SandboxError).field === "internet");
+
+    const none = await api.create({ template: "python" });
+    assert.equal(none.data.internet, undefined, "none unless asked for");
+    assert.equal("internet" in (fake.creates.at(-1)?.body ?? {}), false);
+    await sb.kill();
+    await assert.rejects(sb.setInternet(["pypi.org"]), isError(410, "gone"));
+  });
+});
