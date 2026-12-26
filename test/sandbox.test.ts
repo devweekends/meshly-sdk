@@ -53,6 +53,13 @@ describe("Sandboxes", () => {
     await assert.rejects(api.create({ template: "broken" as "base" }), (e: unknown) => e instanceof SandboxError && /image could not be made/.test(e.message));
   });
 
+  it("ends one that does not start in time, so nothing runs with nobody holding it", async () => {
+    await assert.rejects(api.create({ template: "slow" as "base" }, { waitTimeoutMs: 500 }), isError(0, "timeout"));
+    const made = [...fake.boxes.values()].at(-1)?.data;
+    assert.equal(made?.state, "ended");
+    assert.equal(made?.end_reason, "deleted");
+  });
+
   it("names the field the API refused", async () => {
     await assert.rejects(api.create({ template: "rust" as "base" }), (e: unknown) => isError(400, "invalid_request")(e) && (e as SandboxError).field === "template");
   });

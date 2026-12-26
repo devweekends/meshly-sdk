@@ -113,7 +113,7 @@ A WebSocket with binary messages: one type byte, then the payload. The same fram
 
 ## Agent sandboxes
 
-`Sandboxes` is the client of the sandbox API ([`contracts/sandbox-api.yaml`](https://github.com/devweekends/meshly-control-plane/blob/main/contracts/sandbox-api.yaml) in meshly-control-plane): throw-away Linux microVMs for AI agents and scripts, with no internet unless you name the websites they may reach. Make a sandbox key (`sbk_...`) on the dashboard's Sandboxes page, which also shows the API's address. Keep the key on your server.
+`Sandboxes` is the client of the sandbox API ([`contracts/sandbox-api.yaml`](https://github.com/devweekends/meshly-control-plane/blob/main/contracts/sandbox-api.yaml) in meshly-control-plane): throw-away Linux microVMs for AI agents and scripts, with no internet unless you name the websites they may reach. Make a sandbox key (`sbk_...`) on the dashboard's Sandboxes page, which also shows the API's address. Keep the key on your server. For Python, the same client is in [`python/`](python).
 
 ```ts
 import { Sandboxes, SandboxError } from "@community-cloud/labs";
@@ -138,7 +138,7 @@ try {
 }
 ```
 
-- `create` takes `template` (`base`, `python`, `node`, `browser`) or a custom `image` with `packages` and `build`; `memoryMb` (512 to 4096; the template's by default, 512, or 2048 for `browser`, which needs 1024 or more), `cpus` (1 or 2; 2 for `browser`), `timeoutSeconds` (10 to 3600, default 300), `metadata` and `internet`. It sends an idempotency key, so a create tried again after a lost connection makes one sandbox. `{ wait: false }` answers while it still starts.
+- `create` takes `template` (`base`, `python`, `node`, `browser`) or a custom `image` with `packages` and `build`; `memoryMb` (512 to 4096; the template's by default, 512, or 2048 for `browser`, which needs 1024 or more), `cpus` (1 or 2; 2 for `browser`), `timeoutSeconds` (10 to 3600, default 300), `metadata` and `internet`. It sends an idempotency key, so a create tried again after a lost connection makes one sandbox. `{ wait: false }` answers while it still starts. When the wait stops early (it doesn't start within `waitTimeoutMs`, or its `signal` aborts), the sandbox is ended, so nothing runs with nobody holding it.
 - `exec` runs a string with `bash -c`, or an array as a program and its arguments, with `cwd`, `env`, `stdin`, `timeoutSeconds` and `user`. It is never tried again on its own, since the command may already have run.
 - `files.write`, `read`, `readText` and `list`; a relative path is under `/work`.
 - `setTimeout(seconds)`, `setInternet(allow)`, `refresh()`, `kill()`; `sandboxes.get(id)`, `list()`, `templates()`.

@@ -276,7 +276,11 @@ export class Sandboxes {
     this.#timeout = Math.max(1, options.timeoutMs ?? 30_000);
   }
 
-  /** Starts a sandbox and, unless wait is false, waits until it runs. Throws if it fails to start. */
+  /**
+   * Starts a sandbox and, unless wait is false, waits until it runs. Throws if
+   * it fails to start. When the wait stops early (it doesn't start within
+   * waitTimeoutMs, or the signal aborts), the sandbox is ended first.
+   */
   async create(request: CreateSandboxRequest = {}, options: CreateOptions = {}): Promise<Sandbox> {
     const body: Record<string, unknown> = {};
     if (request.template !== undefined) body.template = request.template;
@@ -298,7 +302,15 @@ export class Sandboxes {
     });
     const sandbox = new Sandbox(this, (await res.json()) as SandboxData);
     if (options.wait === false) return sandbox;
-    await sandbox.waitUntilRunning({ timeoutMs: options.waitTimeoutMs, onProgress: options.onProgress, signal: options.signal });
+    try {
+      await sandbox.waitUntilRunning({ timeoutMs: options.waitTimeoutMs, onProgress: options.onProgress, signal: options.signal });
+    } catch (error) {
+      // It didn't start in time, or the wait was aborted: end it, so it doesn't
+      // run (and cost credits) with nobody holding it. One that failed or ended
+      // has nothing to end.
+      if (sandbox.state === "starting") await sandbox.kill().catch(() => {});
+      throw error;
+    }
     return sandbox;
   }
 

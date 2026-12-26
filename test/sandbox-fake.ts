@@ -67,7 +67,8 @@ export async function startFake(): Promise<Fake> {
         timeout_seconds: Number(b.timeout_seconds ?? 300), created_at: new Date().toISOString(),
         ...(allow.length ? { internet: { allow } } : {}),
       };
-      fake.boxes.set(id, { data, polls: b.template === "broken" ? -1 : 0, files: new Map() });
+      // broken fails to start; slow never does.
+      fake.boxes.set(id, { data, polls: b.template === "broken" ? -1 : b.template === "slow" ? -2 : 0, files: new Map() });
       if (idem) byIdem.set(idem, id);
       return json(res, 201, data);
     }
@@ -82,7 +83,7 @@ export async function startFake(): Promise<Fake> {
     if (!box || !m) return json(res, 404, { error: "no such path", code: "not_found" });
     const rest = m[2] ?? "";
     if (req.method === "GET" && rest === "") {
-      if (box.data.state === "starting") {
+      if (box.data.state === "starting" && box.polls !== -2) {
         if (box.polls < 0) Object.assign(box.data, { state: "failed", error: "its image could not be made" });
         else if (++box.polls >= 2) Object.assign(box.data, { state: "running", expires_at: new Date(Date.now() + 300_000).toISOString() });
         else box.data.progress = { step: "image", percent: 40, detail: "making the template" };

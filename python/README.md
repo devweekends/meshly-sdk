@@ -1,0 +1,94 @@
+# Meshly sandboxes for Python
+
+Throw-away Linux computers for AI agents and scripts, from Python. Start one, run commands and code in it, move files in and out, and end it. It talks to the sandbox API ([contracts/sandbox-api.yaml](https://github.com/devweekends/meshly-control-plane/blob/main/contracts/sandbox-api.yaml) in meshly-control-plane) as the [JavaScript SDK](../README.md#agent-sandboxes) in this repository does, with the same behaviour: the same retries, idempotent creates and errors.
+
+It uses only Python's standard library (Python 3.9 or newer), so it installs nothing else.
+
+## Install
+
+It is not on PyPI yet. From a checkout of this repository:
+
+```bash
+pip install ./python
+```
+
+or from GitHub:
+
+```bash
+pip install "git+https://github.com/devweekends/meshly-sdk#subdirectory=python"
+```
+
+## Start
+
+Make a sandbox key on the dashboard's **Sandboxes** page. Keep it on your server: anyone with it can start sandboxes on your credits.
+
+```bash
+export MESHLY_SANDBOX_KEY=sbk_...
+# MESHLY_SANDBOX_URL is https://meshlycloud.com/sandbox/v1 unless you set it
+```
+
+```python
+from meshly import Sandboxes
+
+api = Sandboxes()  # or Sandboxes("https://meshlycloud.com/sandbox/v1", "sbk_...")
+
+with api.create("python", timeout_seconds=600) as sb:  # ended when the block ends
+    sb.files.write("scores.csv", "name,score\nada,9\nlin,7\n")
+    r = sb.run_code("import pandas as pd; print(pd.read_csv('scores.csv').score.mean())")
+    print(r.stdout)  # 8.0
+    print(sb.exec("ls -la").stdout)
+```
+
+`examples/quickstart.py` is the same as a script.
+
+## What it does
+
+- `api.create(template, ...)` starts a sandbox and waits until it runs. `template` is `base` (the default), `python`, `node` or `browser`; for a custom one give `image` (with `packages` and a `build` script). It also takes `memory_mb` (512 to 4096), `cpus` (1 or 2), `timeout_seconds` (10 to 3600, default 300), `metadata` and `internet`, the websites it may reach (`["pypi.org", "*.github.com"]`, or `["*"]` for all; none by default).
+  - `wait=False` answers while it still starts; `on_progress` is called with each state it reports while it starts.
+  - It sends an idempotency key, so a create tried again after a lost connection makes one sandbox.
+  - If waiting stops early (it doesn't start within `wait_timeout` seconds, or you press Ctrl-C), the sandbox is ended, so nothing runs with nobody holding it.
+- `sb.exec(command, ...)` runs a string with `bash -c`, or a list as a program and its arguments, with `cwd`, `env`, `stdin`, `timeout_seconds` and `user`. It answers an `ExecResult`: `exit_code`, `stdout`, `stderr`, `timed_out`, `duration_ms` and `ok`. With `on_stdout` or `on_stderr` the output comes to them as it is written. A command is never tried again after a lost connection, since it may already have run.
+- `sb.run_code(code, language)` saves the code as a script and runs it with `python3`, `node` or `bash`. Nothing needs quoting.
+- `sb.files.write(path, data, mode=0o755)`, `read`, `read_text` and `list`. A relative path is under `/work`; a file can be up to 100 MiB.
+- `sb.set_timeout(seconds)`, `sb.set_internet(names)`, `sb.refresh()`, `sb.kill()`.
+- `api.get(id)`, `api.list(include_ended=False)`, `api.templates()`.
+- `Sandbox.create(...)` and `Sandbox.connect(id)` do the same with the key in `MESHLY_SANDBOX_KEY`, for short scripts.
+
+## Async
+
+`AsyncSandboxes` and `AsyncSandbox` do the same for asyncio code:
+
+```python
+import asyncio
+from meshly import AsyncSandboxes
+
+async def main():
+    api = AsyncSandboxes()
+    async with api.create("python") as sb:
+        r = await sb.exec("python3 -c 'print(2 + 2)'")
+        print(r.stdout)
+    # Several at once:
+    boxes = await asyncio.gather(*(api.create("node") for _ in range(3)))
+    await asyncio.gather(*(b.kill() for b in boxes))
+
+asyncio.run(main())
+```
+
+Each call runs in a worker thread, so the event loop never waits on the network and nothing else needs installing. Output callbacks run on the event loop's thread, in order, and all of them have run by the time the call returns. Cancelling an await stops the waiting, not the call: a command goes on to its end, and one that had not started yet does not run. A cancelled create ends the sandbox it makes.
+
+## Errors and credits
+
+Every failure is a `SandboxError` with `status` (0 when there was no answer), `code` (such as `no_capacity`, `no_credits`, `gone`, `network`) and `field`, the field at fault for `invalid_request`. A call that found the API busy (429 or 503) or lost its connection is tried again where that is safe.
+
+On a community machine a sandbox costs credits. When the account can't pay for it, `create` fails with 402 `no_credits`, and the error also has `balance`, `needed` and `add_credits_url` when the API gives them. A sandbox holds credits for its whole time limit when it starts ([0052](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0052-real-billing.md)), so a shorter `timeout_seconds` may start where a long one can't.
+
+The client never follows a redirect, since that would send your key to another address.
+
+## Tests
+
+```bash
+cd python
+python -m unittest discover -s tests -t .
+```
+
+The tests run against a fake of the API (`tests/fake_api.py`), so they need no server and no network.
