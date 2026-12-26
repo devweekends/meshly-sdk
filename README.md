@@ -1,6 +1,6 @@
 # @community-cloud/labs
 
-A client for Meshly's Labs API ([`contracts/labs-api.yaml`](https://github.com/devweekends/meshly-control-plane/blob/main/contracts/labs-api.yaml) in meshly-control-plane), with helpers for Edorax's shell labs.
+A client for Meshly's Labs API ([`contracts/labs-api.yaml`](https://github.com/devweekends/meshly-control-plane/blob/main/contracts/labs-api.yaml) in meshly-control-plane), with helpers for Edorax's shell labs, and for its agent sandboxes ([below](#agent-sandboxes)).
 
 **Status: draft.** The package's tests run against a fake of the contract (`test/fake-api.ts`). The control plane's `/labs/v1` is built on the `feat/labs` branch and was tested end to end with Edorax running locally. Names and shapes may change when the team agrees the contract.
 
@@ -110,6 +110,83 @@ A WebSocket with binary messages: one type byte, then the payload. The same fram
 | 0 | both | UTF-8 bytes typed or printed |
 | 1 | browser to machine | JSON `{"cols": N, "rows": N}` |
 | 3 | machine to browser | JSON `{"code": N}`; the shell ended |
+
+## Agent sandboxes
+
+`Sandboxes` is the client of the sandbox API ([`contracts/sandbox-api.yaml`](https://github.com/devweekends/meshly-control-plane/blob/main/contracts/sandbox-api.yaml) in meshly-control-plane): throw-away Linux microVMs for AI agents and scripts, with no internet unless you name the websites they may reach. Make a sandbox key (`sbk_...`) on the dashboard's Sandboxes page, which also shows the API's address. Keep the key on your server. For Python, the same client is in [`python/`](python).
+
+```ts
+import { Sandboxes, SandboxError } from "@community-cloud/labs";
+
+const sandboxes = new Sandboxes({ baseUrl: process.env.SANDBOX_URL!, key: process.env.SANDBOX_KEY! });
+
+const sb = await sandboxes.create({ template: "python", timeoutSeconds: 600 }); // waits until it runs
+try {
+  await sb.files.write("data.csv", "x,y\n1,2\n3,4\n");
+  const r = await sb.exec("python3 -c 'import pandas; print(pandas.read_csv(\"data.csv\").sum())'");
+  console.log(r.exitCode, r.stdout);
+
+  // Output as it comes, for a long command.
+  await sb.exec(["pip", "list"], { onStdout: (t) => process.stdout.write(t), onStderr: (t) => process.stderr.write(t) });
+
+  const png = await sb.files.read("out/chart.png"); // a file your code made, as a Uint8Array
+} catch (e) {
+  if (e instanceof SandboxError) console.error(e.status, e.code, e.message);
+  throw e;
+} finally {
+  await sb.kill();
+}
+```
+
+- `create` takes `template` (`base`, `python`, `node`, `browser`) or a custom `image` with `packages` and `build`; `memoryMb` (512 to 4096; the template's by default, 512, or 2048 for `browser`, which needs 1024 or more), `cpus` (1 or 2; 2 for `browser`), `timeoutSeconds` (10 to 3600, default 300), `metadata` and `internet`. It sends an idempotency key, so a create tried again after a lost connection makes one sandbox. `{ wait: false }` answers while it still starts. When the wait stops early (it doesn't start within `waitTimeoutMs`, or its `signal` aborts), the sandbox is ended, so nothing runs with nobody holding it.
+- `exec` runs a string with `bash -c`, or an array as a program and its arguments, with `cwd`, `env`, `stdin`, `timeoutSeconds` and `user`. It is never tried again on its own, since the command may already have run.
+- `files.write`, `read`, `readText` and `list`; a relative path is under `/work`.
+- `setTimeout(seconds)`, `setInternet(allow)`, `refresh()`, `kill()`; `sandboxes.get(id)`, `list()`, `templates()`.
+- Every failure is a `SandboxError` with the HTTP `status` (0 when there was no answer), a `code` such as `no_capacity`, `no_credits` or `gone`, and the `field` at fault.
+- On a community machine a sandbox holds credits for its whole `timeoutSeconds` when it starts, on top of the time left on the account's other sandboxes ([decision 0052](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0052-real-billing.md)). When they aren't there, `create` (and `setTimeout`) fails with 402 `no_credits`, and the error carries the account's `balance`, the credits it `needed` and `addCreditsUrl`, the dashboard page that adds them. A shorter time limit may start where a long one can't.
+
+### The internet and the browser
+
+A sandbox reaches no network unless `internet.allow` names websites: `pypi.org` is that name only, `*.github.com` its subdomains (not `github.com` itself), and `*` every website. A filter on the machine lets it reach those names over HTTPS and HTTP, and nothing else: no IP addresses, no other ports, nothing on the machine's own network ([decision 0049](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0049-sandbox-internet.md) in meshly-control-plane). Only machines whose owner ran `meshly labs internet on` take such sandboxes; with none, `create` fails with 503 (`no_capacity`) and says so.
+
+The `browser` template has Chromium and Playwright for Python:
+
+```ts
+const web = await sandboxes.create({ template: "browser", internet: { allow: ["example.com"] } });
+await web.files.write("shot.py", [
+  "from playwright.sync_api import sync_playwright",
+  "with sync_playwright() as p:",
+  "    page = p.chromium.launch().new_page()",
+  "    page.goto('https://example.com')",
+  "    page.screenshot(path='/work/shot.png')",
+  "    print(page.title())",
+].join("\n"));
+console.log((await web.exec("python3 shot.py")).stdout); // Example Domain
+const png = await web.files.read("shot.png");
+
+console.log((await web.refresh()).internet?.blocked); // names its filter turned away lately
+await web.setInternet(["example.com", "*.wikipedia.org"]); // at once, while it runs; [] cuts it off
+await web.kill();
+```
+
+`chromium --headless --screenshot=/work/page.png https://example.com` does the same in one command.
+
+### Use sandboxes from an AI agent (MCP)
+
+[`mcp/`](mcp/) is an MCP server over the same API: an agent that speaks the Model Context Protocol, such as Claude Code, gets tools to start sandboxes, run commands and code in them, move files between them and your computer, and end them. It is this SDK and Node 22.18 or later, nothing to install. Add it to Claude Code with your sandbox key:
+
+```bash
+claude mcp add meshly-sandboxes --scope user --env MESHLY_SANDBOX_KEY=sbk_... -- node /path/to/meshly-sdk/mcp/main.ts
+```
+
+Then ask the agent for work that needs a computer, for example "In a Meshly sandbox, make 1,000 rows of sample sales data, chart the sales per month with pandas and download the chart", or "Start a Meshly browser sandbox that may reach example.com, take a screenshot of https://example.com and tell me what it shows". Its tools: `sandbox_templates`, `sandbox_create`, `sandbox_status`, `sandbox_list`, `sandbox_exec`, `sandbox_run_code`, `sandbox_screenshot`, `sandbox_write_file`, `sandbox_read_file`, `sandbox_list_files`, `sandbox_upload`, `sandbox_download`, `sandbox_set_timeout`, `sandbox_set_internet` and `sandbox_end`.
+
+- `sandbox_screenshot` opens a page in a browser sandbox (a website it may reach, `http://localhost:PORT` in the sandbox, or an HTML file in it) and answers the picture, so the agent sees it. The picture stays in the sandbox too.
+- `sandbox_create`'s `internet` and `sandbox_set_internet` name the websites a sandbox may reach; without them it has none.
+- A sandbox it starts lives 10 minutes unless it asks for longer, and ends when the agent goes away (the server's input closes).
+- Long output is cut to its start and end; `sandbox_read_file` says when a file is binary, for `sandbox_download`.
+- `MESHLY_SANDBOX_URL` points it at another API than `https://meshlycloud.com/sandbox/v1`.
+- It speaks MCP's stdio transport itself (JSON-RPC, tools only), so it adds no npm package.
 
 ## Develop
 

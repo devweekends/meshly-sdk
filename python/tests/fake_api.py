@@ -1,0 +1,273 @@
+"""A fake of the sandbox API (contracts/sandbox-api.yaml) for the tests, as the
+JavaScript SDK's test/sandbox-fake.ts is: sandboxes in memory that run after
+two looks, commands answered by a table, files in a dict. Not the real
+server: the control plane's internal/cp/sandboxes_test.go tests that.
+
+Templates for the tests: broken fails to start, slow never does.
+Commands: "echo X" prints X, "exit 3" fails, "both" writes to stdout and
+stderr; streamed, "lose" loses its connection and "cut" stops mid-way.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlsplit
+
+KEY = "sbk_test"
+
+TEMPLATES = [
+    {"name": "base", "description": "Ubuntu 24.04", "image": "docker.io/library/ubuntu:24.04", "memory_mb": 512, "cpus": 1},
+    {
+        "name": "python",
+        "description": "Python 3.12 with numpy and pandas",
+        "image": "docker.io/library/python:3.12-slim",
+        "memory_mb": 512,
+        "cpus": 1,
+        "packages": ["numpy", "pandas"],
+    },
+    {
+        "name": "browser",
+        "description": "Chromium with Playwright for Python",
+        "image": "mcr.microsoft.com/playwright/python",
+        "memory_mb": 2048,
+        "cpus": 2,
+        "min_memory_mb": 1024,
+    },
+]
+
+# What a script prints when it runs, by its text.
+RUNS = {"print(1+1)": "2\n", "console.log(6*7)": "42\n"}
+
+# Commands: stdout, stderr, exit code.
+COMMANDS: Dict[str, Tuple[str, str, int]] = {"exit 3": ("", "boom\n", 3), "both": ("out\n", "err\n", 0)}
+
+
+def _now(plus: float = 0) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + plus))
+
+
+def _abs(path: str) -> str:
+    return path if path.startswith("/") else "/work/" + path
+
+
+class Fake:
+    """The fake API on 127.0.0.1, at url."""
+
+    def __init__(self) -> None:
+        self.boxes: Dict[str, Dict[str, Any]] = {}
+        self.creates: List[Dict[str, Any]] = []
+        self.execs: List[Dict[str, Any]] = []
+        # Answers the next calls to a path with this status: {"path": regex,
+        # "status", "times", and optionally "body" and "headers"}.
+        self.fail_next: List[Dict[str, Any]] = []
+        self._by_idem: Dict[str, str] = {}
+        self._n = 0
+        self._lock = threading.RLock()
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                with fake._lock:
+                    fake._handle(self)
+
+            do_POST = do_PUT = do_DELETE = do_GET
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}/sandbox/v1"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+    def last_box(self) -> Dict[str, Any]:
+        return list(self.boxes.values())[-1]["data"]
+
+    def _handle(self, h: BaseHTTPRequestHandler) -> None:
+        u = urlsplit(h.path)
+        p = re.sub(r"^/sandbox/v1", "", u.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        length = int(h.headers.get("Content-Length") or 0)
+        raw = h.rfile.read(length) if length else b""
+        fail = next((f for f in self.fail_next if f["times"] > 0 and re.search(f["path"], p)), None)
+        if fail is not None:
+            fail["times"] -= 1
+            body = fail.get("body") or {"error": "busy", "code": "no_capacity"}
+            return _json(h, fail["status"], body, {"Retry-After": "0", **fail.get("headers", {})})
+        if h.headers.get("Authorization") != f"Bearer {KEY}":
+            return _json(h, 401, {"error": "a sandbox key is needed", "code": "unauthorized"})
+        m = re.match(r"^/sandboxes/([^/]+)(/.*)?$", p)
+        box = self.boxes.get(m.group(1)) if m else None
+        if m and box is None:
+            return _json(h, 404, {"error": "no such sandbox", "code": "not_found"})
+        if h.command == "POST" and p == "/sandboxes":
+            return self._create(h, json.loads(raw or b"{}"))
+        if h.command == "GET" and p == "/sandboxes":
+            shown = [b["data"] for b in self.boxes.values() if q.get("all") == "1" or b["data"]["state"] in ("starting", "running")]
+            return _json(h, 200, {"sandboxes": shown})
+        if h.command == "GET" and p == "/templates":
+            return _json(h, 200, {"templates": TEMPLATES})
+        if box is None or m is None:
+            return _json(h, 404, {"error": "no such path", "code": "not_found"})
+        rest = m.group(2) or ""
+        data = box["data"]
+        if rest == "" and h.command == "GET":
+            self._look(box)
+            return _json(h, 200, data)
+        if rest == "" and h.command == "DELETE":
+            if data["state"] in ("starting", "running"):
+                data.update(state="ended", end_reason="deleted", ended_at=_now())
+                data.pop("progress", None)
+            return _empty(h, 204)
+        if data["state"] not in ("starting", "running"):
+            return _json(h, 410, {"error": "the sandbox has ended", "code": "gone"})
+        body = json.loads(raw) if raw and rest in ("/timeout", "/internet", "/exec") else {}
+        if h.command == "POST" and rest == "/timeout":
+            data["timeout_seconds"] = body["timeout_seconds"]
+            return _json(h, 200, data)
+        if h.command == "POST" and rest == "/internet":
+            allow = body.get("allow") or []
+            if any(" " in a for a in allow):
+                return _json(h, 400, {"error": "allow: not a website's name", "code": "invalid_request", "field": "allow"})
+            if "conflict.example" in allow:
+                return _json(h, 409, {"error": "this sandbox's machine doesn't give sandboxes the internet", "code": "conflict"})
+            if allow:
+                data["internet"] = {"allow": allow}
+            else:
+                data.pop("internet", None)
+            return _json(h, 200, data)
+        if h.command == "POST" and rest == "/exec":
+            return self._exec(h, box, body, q.get("stream") == "1")
+        if rest == "/files" and h.command == "PUT":
+            box["files"][_abs(q["path"])] = (raw, q.get("mode", "644"))
+            return _empty(h, 204)
+        if rest == "/files" and h.command == "GET":
+            f = box["files"].get(_abs(q["path"]))
+            if f is None:
+                return _json(h, 404, {"error": "no such file", "code": "not_found"})
+            return _bytes(h, 200, f[0])
+        if rest == "/files/list" and h.command == "GET":
+            d = _abs(q.get("path", "/work")).rstrip("/")
+            entries = [
+                {"name": k[len(d) + 1 :], "path": k, "type": "file", "size": len(v[0]), "mode": v[1], "modified_at": _now()}
+                for k, v in sorted(box["files"].items())
+                if k.startswith(d + "/") and "/" not in k[len(d) + 1 :]
+            ]
+            return _json(h, 200, {"path": d, "entries": entries, "truncated": False})
+        return _json(h, 404, {"error": "no such path", "code": "not_found"})
+
+    def _create(self, h: BaseHTTPRequestHandler, b: Dict[str, Any]) -> None:
+        idem = h.headers.get("Idempotency-Key")
+        self.creates.append({"body": b, "idem": idem})
+        if idem and idem in self._by_idem:
+            return _json(h, 200, self.boxes[self._by_idem[idem]]["data"])
+        if b.get("template") == "rust":
+            return _json(h, 400, {"error": "template is base, python, node or browser", "code": "invalid_request", "field": "template"})
+        allow = (b.get("internet") or {}).get("allow") or []
+        if any(" " in a for a in allow):
+            return _json(h, 400, {"error": "internet.allow: not a website's name", "code": "invalid_request", "field": "internet"})
+        self._n += 1
+        sid = f"sbx_{self._n:06d}"
+        browser = b.get("template") == "browser"
+        data: Dict[str, Any] = {
+            "id": sid,
+            "template": b.get("template", "base"),
+            "image": "docker.io/library/python:3.12-slim",
+            "state": "starting",
+            "progress": {"step": "queued", "percent": 0},
+            "memory_mb": b.get("memory_mb", 2048 if browser else 512),
+            "cpus": b.get("cpus", 2 if browser else 1),
+            "timeout_seconds": b.get("timeout_seconds", 300),
+            "created_at": _now(),
+        }
+        if b.get("metadata"):
+            data["metadata"] = b["metadata"]
+        if allow:
+            data["internet"] = {"allow": allow}
+        polls = {"broken": -1, "slow": -2}.get(b.get("template", ""), 0)
+        self.boxes[sid] = {"data": data, "polls": polls, "files": {}}
+        if idem:
+            self._by_idem[idem] = sid
+        return _json(h, 201, data)
+
+    def _look(self, box: Dict[str, Any]) -> None:
+        d = box["data"]
+        if d["state"] != "starting" or box["polls"] == -2:
+            return
+        if box["polls"] == -1:
+            d.update(state="failed", error="the image could not be made: manifest unknown")
+            d.pop("progress", None)
+            return
+        box["polls"] += 1
+        if box["polls"] >= 2:
+            d.update(state="running", expires_at=_now(d["timeout_seconds"]))
+            d.pop("progress", None)
+        else:
+            d["progress"] = {"step": "image", "percent": 40, "detail": "making the template"}
+
+    def _exec(self, h: BaseHTTPRequestHandler, box: Dict[str, Any], b: Dict[str, Any], stream: bool) -> None:
+        self.execs.append(b)
+        cmd: Optional[str] = b.get("command")
+        args = b.get("args") or []
+        if cmd == "missing":
+            return _json(h, 500, {"error": "exec: no such program", "code": "failed"})
+        out, err, code = "", "", 0
+        if len(args) == 2 and args[1] in box["files"]:
+            out = RUNS.get(box["files"][args[1]][0].decode("utf-8").strip(), f"ran {args[1]}\n")
+        elif cmd is not None and cmd.startswith("echo "):
+            out = cmd[5:] + "\n"
+        elif cmd in COMMANDS:
+            out, err, code = COMMANDS[cmd]
+        elif cmd in ("lose", "cut"):
+            out = "partial\n"
+        if not stream:
+            answer = {"exit_code": code, "stdout": out, "stderr": err, "stdout_truncated": False, "stderr_truncated": False, "timed_out": False, "duration_ms": 12}
+            # Spaces first, as the API's keepalive while a long command runs.
+            return _bytes(h, 200, b"    " + json.dumps(answer).encode(), "application/json")
+        h.send_response(200)
+        h.send_header("Content-Type", "application/x-ndjson")
+        h.end_headers()
+        events: List[Dict[str, Any]] = []
+        if out:
+            events.append({"type": "stdout", "data": out})
+        events.append({"type": "keepalive"})
+        if err:
+            events.append({"type": "stderr", "data": err})
+        if cmd == "lose":
+            events.append({"type": "error", "error": "the run's connection was lost"})
+        elif cmd != "cut":
+            events.append({"type": "exit", "exit_code": code, "timed_out": False, "duration_ms": 12})
+        for event in events:
+            h.wfile.write((json.dumps(event) + "\n").encode())
+            h.wfile.flush()
+            time.sleep(0.005)
+
+
+def _bytes(h: BaseHTTPRequestHandler, status: int, b: bytes, ctype: str = "application/octet-stream", headers: Optional[Dict[str, str]] = None) -> None:
+    h.send_response(status)
+    h.send_header("Content-Type", ctype)
+    h.send_header("Content-Length", str(len(b)))
+    for k, v in (headers or {}).items():
+        h.send_header(k, v)
+    h.end_headers()
+    h.wfile.write(b)
+
+
+def _json(h: BaseHTTPRequestHandler, status: int, v: Any, headers: Optional[Dict[str, str]] = None) -> None:
+    _bytes(h, status, json.dumps(v).encode(), "application/json", headers)
+
+
+def _empty(h: BaseHTTPRequestHandler, status: int) -> None:
+    h.send_response(status)
+    h.send_header("Content-Length", "0")
+    h.end_headers()
