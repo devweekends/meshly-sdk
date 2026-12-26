@@ -193,6 +193,23 @@ describe("the sandbox MCP server", () => {
     await c.close();
   });
 
+  it("tells the agent what credits a sandbox needs, what else would do, and where to add them", async () => {
+    const c = connect(api);
+    fake.failNext.push({
+      path: /^\/sandboxes$/, status: 402, times: 1,
+      body: {
+        code: "no_credits",
+        error: "this sandbox could cost up to 240 credits (an hour at 4 a minute), and your account has 100: add credits on the dashboard's Credits page, give it a shorter timeout_seconds, or end another sandbox",
+        balance: 100, needed: 240, add_credits_url: "https://dash.example/credits",
+      },
+    });
+    const short = await c.tool("sandbox_create", { template: "python", timeout_seconds: 3600 });
+    assert.equal(short.isError, true);
+    assert.match(short.text, /could cost up to 240 credits .*a shorter timeout_seconds.* \(no_credits\)\. Credits are added at https:\/\/dash\.example\/credits\.$/);
+    assert.doesNotMatch(short.text, /no credits left/, "the account may have some: just not enough for this");
+    await c.close();
+  });
+
   it("gives a sandbox the websites asked for, changes them, and says so", async () => {
     const c = connect(api);
     const made = await c.tool("sandbox_create", { template: "browser", internet: ["pypi.org", "*.github.com"] });

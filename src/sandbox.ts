@@ -172,14 +172,33 @@ export class SandboxError extends Error {
   readonly field: string | undefined;
   /** Seconds to wait before trying again (429 and 503). */
   readonly retryAfter: number | undefined;
+  /** For no_credits: the account's credits now. */
+  readonly balance: number | undefined;
+  /**
+   * For no_credits: the credits the call needed, when the API says. A sandbox
+   * holds credits for its whole time limit, so a shorter timeoutSeconds needs fewer.
+   */
+  readonly needed: number | undefined;
+  /** For no_credits: the dashboard page where credits are added. */
+  readonly addCreditsUrl: string | undefined;
 
-  constructor(message: string, status: number, code: SandboxErrorCode, field?: string, retryAfter?: number) {
+  constructor(
+    message: string,
+    status: number,
+    code: SandboxErrorCode,
+    field?: string,
+    retryAfter?: number,
+    credits?: { balance?: number; needed?: number; addCreditsUrl?: string },
+  ) {
     super(message);
     this.name = "SandboxError";
     this.status = status;
     this.code = code;
     this.field = field;
     this.retryAfter = retryAfter;
+    this.balance = credits?.balance;
+    this.needed = credits?.needed;
+    this.addCreditsUrl = credits?.addCreditsUrl;
   }
 }
 
@@ -187,17 +206,21 @@ async function errorOf(res: Response): Promise<SandboxError> {
   let message = `The sandbox API answered ${res.status}`;
   let code: string = res.status === 503 ? "no_capacity" : res.status === 404 ? "not_found" : res.status === 401 ? "unauthorized" : "internal";
   let field: string | undefined;
+  const credits: { balance?: number; needed?: number; addCreditsUrl?: string } = {};
   try {
     const b = (await res.json()) as Record<string, unknown>;
     if (typeof b.error === "string" && b.error) message = b.error;
     if (typeof b.code === "string" && b.code) code = b.code;
     if (typeof b.field === "string") field = b.field;
+    if (typeof b.balance === "number") credits.balance = b.balance;
+    if (typeof b.needed === "number") credits.needed = b.needed;
+    if (typeof b.add_credits_url === "string" && b.add_credits_url) credits.addCreditsUrl = b.add_credits_url;
   } catch {
     // Not JSON: keep the status's code.
   }
   const header = res.headers.get("retry-after");
   const seconds = header === null ? NaN : Number(header);
-  return new SandboxError(message, res.status, code, field, Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined);
+  return new SandboxError(message, res.status, code, field, Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined, credits);
 }
 
 const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>

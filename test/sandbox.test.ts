@@ -57,6 +57,22 @@ describe("Sandboxes", () => {
     await assert.rejects(api.create({ template: "rust" as "base" }), (e: unknown) => isError(400, "invalid_request")(e) && (e as SandboxError).field === "template");
   });
 
+  it("says what credits a sandbox needs when the account is short, without trying again", async () => {
+    const creates = fake.creates.length;
+    fake.failNext.push({
+      path: /^\/sandboxes$/, status: 402, times: 1,
+      body: {
+        code: "no_credits", error: "this sandbox could cost up to 240 credits (an hour at 4 a minute), and your account has 100",
+        balance: 100, needed: 240, add_credits_url: "https://dash.example/credits",
+      },
+    });
+    await assert.rejects(api.create({ template: "python", timeoutSeconds: 3600 }), (e: unknown) => {
+      const s = e as SandboxError;
+      return isError(402, "no_credits")(e) && s.balance === 100 && s.needed === 240 && s.addCreditsUrl === "https://dash.example/credits";
+    });
+    assert.equal(fake.creates.length, creates, "a 402 is not tried again");
+  });
+
   it("refuses a wrong key", async () => {
     const other = new Sandboxes({ baseUrl: fake.url, key: "sbk_wrong" });
     await assert.rejects(other.list(), isError(401, "unauthorized"));

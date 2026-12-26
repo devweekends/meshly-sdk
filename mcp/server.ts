@@ -606,7 +606,7 @@ const HINTS: Record<string, string> = {
   gone: "This sandbox has ended and its files are gone: start a new one with sandbox_create",
   no_capacity: "No machine has room for it now: try again in a minute, or with less memory",
   unavailable: "No machine can run it now; if this goes on, the platform's admin has to look at the sandbox machines",
-  no_credits: "The account has no credits left",
+  no_credits: "Credits are added on the dashboard's Credits page",
   rate_limited: "Too many calls at once: wait a little and try again",
   too_large: "A file can be at most 100 MiB",
 };
@@ -615,7 +615,14 @@ function problem(e: unknown): string {
   if (e instanceof ToolError) return e.message;
   if (e instanceof SandboxError) {
     // No machine that gives sandboxes the internet: the message says so, and room is not the problem.
-    const hint = e.code === "no_capacity" && /internet/.test(e.message) ? undefined : HINTS[e.code];
+    // Short of credits: the message says how many it needs and what else would do (a shorter time
+    // limit, ending another sandbox); the hint gives the page that adds them.
+    const hint =
+      e.code === "no_capacity" && /internet/.test(e.message)
+        ? undefined
+        : e.code === "no_credits" && e.addCreditsUrl
+          ? `Credits are added at ${e.addCreditsUrl}`
+          : HINTS[e.code];
     return `${e.message} (${e.code}${e.field ? `, ${e.field}` : ""})${hint ? `. ${hint}.` : ""}`;
   }
   if (e instanceof Error && (e.name === "AbortError" || e.name === "TimeoutError")) return "cancelled";

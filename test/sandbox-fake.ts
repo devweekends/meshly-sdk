@@ -13,7 +13,8 @@ export interface Fake {
   boxes: Map<string, { data: SandboxData; polls: number; files: Files }>;
   creates: { body: Record<string, unknown>; idem: string | undefined }[];
   execs: Record<string, unknown>[];
-  failNext: { path: RegExp; status: number; times: number }[];
+  /** Answers the next calls to a path with this status, and body (by default a 503's). */
+  failNext: { path: RegExp; status: number; times: number; body?: Record<string, unknown> }[];
   /** Plays a command's part, as a program in the sandbox would: its answer, or undefined for the usual one. */
   onExec?: (body: Record<string, unknown>, files: Files, sandbox: SandboxData) => { exit_code: number; stdout: string; stderr: string } | undefined;
   close(): Promise<void>;
@@ -43,7 +44,7 @@ export async function startFake(): Promise<Fake> {
     if (fail) {
       fail.times--;
       res.writeHead(fail.status, { "content-type": "application/json", "retry-after": "0" });
-      return res.end(JSON.stringify({ error: "busy", code: "no_capacity" }));
+      return res.end(JSON.stringify(fail.body ?? { error: "busy", code: "no_capacity" }));
     }
     if (req.headers.authorization !== `Bearer ${KEY}`) return json(res, 401, { error: "a sandbox key is needed", code: "unauthorized" });
     const m = p.match(/^\/sandboxes\/([^/]+)(\/.*)?$/);
