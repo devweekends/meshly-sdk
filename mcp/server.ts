@@ -1,0 +1,783 @@
+// An MCP server (Model Context Protocol) over the sandbox API: it gives an AI
+// agent such as Claude Code tools to start sandboxes, run commands and code in
+// them, see web pages in them, move files in and out, and end them. Its tools
+// call the sandbox API with the person's sandbox key, through this SDK's
+// Sandboxes client.
+//
+// It speaks MCP's stdio transport itself (JSON-RPC 2.0, one message a line on
+// stdin and stdout) and offers tools only: initialize, ping, tools/list,
+// tools/call and notifications/cancelled. So it needs no npm package, like the
+// rest of this SDK (scripts/ci-guard.sh keeps it that way). main.ts starts it;
+// the README's "Use sandboxes from an AI agent" says how to add it to Claude Code.
+
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import type { Readable, Writable } from "node:stream";
+import { SandboxError } from "../src/index.ts";
+import type { Sandbox, SandboxData, Sandboxes, SandboxTemplateName } from "../src/index.ts";
+
+export const SERVER_NAME = "meshly-sandboxes";
+const VERSION = "0.1.0";
+
+/** The MCP versions it knows, newest first: tools work the same in each. */
+export const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/** What the agent is told about the tools when it connects. */
+const INSTRUCTIONS = `Meshly sandboxes are throw-away Linux computers (microVMs) for running code and commands away from this computer.
+Start one with sandbox_create. The templates are python (Python 3.12 with numpy, pandas, matplotlib, seaborn, scipy, scikit-learn, requests, pillow, openpyxl, beautifulsoup4, sympy), node (Node.js 22 with npm, TypeScript, tsx), base (Ubuntu 24.04 with bash, Python 3, git, curl, jq, sqlite3) and browser (Chromium with Playwright for Python).
+Run shell commands with sandbox_exec, or a whole script with sandbox_run_code. Commands run as root in /work.
+A sandbox has no internet unless sandbox_create's internet names the websites it may reach: pypi.org, *.github.com (its subdomains) or * for every website. Change them on a running sandbox with sandbox_set_internet. Without them, pip install, npm install and downloads fail: use what its template has, or make a custom one with sandbox_create's image and packages (installed once, with internet, when the template is made).
+To see a web page, start a browser sandbox and call sandbox_screenshot with its address: a website the sandbox may reach, a server running in the sandbox (http://localhost:8000) or an HTML file in it. It answers the picture. To click, type or read a page, run a Playwright for Python script in the browser sandbox with sandbox_run_code.
+Move files from and to this computer with sandbox_upload and sandbox_download, or write and read text files with sandbox_write_file and sandbox_read_file.
+Every minute a sandbox runs costs credits: end it with sandbox_end when the task is done. It also ends when its time runs out (sandbox_create's timeout_seconds, changed with sandbox_set_timeout) and when this server stops.`;
+
+const DEFAULT_TIMEOUT = 600; // a sandbox's life, in seconds, unless the agent asks otherwise
+const CREATE_WAIT_MS = 120_000; // how long sandbox_create waits for it to run
+const MAX_STATUS_WAIT = 300;
+const MAX_STDOUT = 20_000; // characters of a command's output given back to the agent
+const MAX_STDERR = 10_000;
+const MAX_READ = 50_000;
+const MAX_UPLOAD = 100 << 20; // the API's limit for one file
+const RUNS_DIR = "/tmp/mcp-runs"; // sandbox_run_code's scripts, out of /work
+const SHOT_HEIGHT = 4000; // a full-page screenshot is cut at this many pixels: a taller picture is too small to read
+const SHOT_INLINE = 1_500_000; // a screenshot's PNG over this many bytes is shown as a JPEG instead
+
+/** What a tool answers: text, or text and pictures. */
+type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
+
+type Prop =
+  | { type: "string"; description: string; enum?: string[] }
+  | { type: "integer"; description: string; enum?: number[]; minimum?: number; maximum?: number }
+  | { type: "boolean"; description: string }
+  | { type: "array"; description: string; items: { type: "string" } }
+  | { type: "object"; description: string; additionalProperties: { type: "string" } };
+
+type Args = Record<string, unknown>;
+
+interface Tool {
+  name: string;
+  title: string;
+  description: string;
+  properties: Record<string, Prop>;
+  required: string[];
+  annotations: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
+  run(args: Args, s: Session, signal: AbortSignal): Promise<string | Content[]>;
+}
+
+/** A tool's failure, told to the agent as it is. */
+class ToolError extends Error {}
+
+const id: Prop = { type: "string", description: "The sandbox's id (sbx_...), from sandbox_create or sandbox_list" };
+
+const str = (a: Args, k: string): string | undefined => (typeof a[k] === "string" ? (a[k] as string) : undefined);
+const num = (a: Args, k: string): number | undefined => (typeof a[k] === "number" ? (a[k] as number) : undefined);
+
+/** A path in a sandbox as the API takes it: a relative one is under /work. */
+const inBox = (path: string): string => (path.startsWith("/") ? path : `/work/${path.replace(/^\.\//, "")}`);
+
+/**
+ * The page sandbox_screenshot opens: an address with a scheme as it is, a
+ * path or an HTML file's name as a file in the sandbox, localhost over
+ * http, and any other name as a website over https.
+ */
+export function pageOf(url: string): string {
+  const u = url.trim();
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(u) || /^(data|about):/i.test(u)) return u;
+  if (u.startsWith("/") || u.startsWith(".") || /\.(html?|xhtml|svg)$/i.test(u)) return inBox(u);
+  if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(u)) return `http://${u}`;
+  return `https://${u}`;
+}
+
+/**
+ * sandbox_screenshot's script, run with python3 in a browser sandbox. Its
+ * settings come on stdin; it answers one line of JSON. The sandbox is its
+ * own VM, so Chromium's own sandbox stays off, as Playwright leaves it.
+ */
+const SHOT_SCRIPT = `import json, os, sys
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+a = json.load(sys.stdin)
+url = a["url"]
+if url.startswith("/"):
+    if not os.path.isfile(url):
+        print(json.dumps({"error": "there is no file " + url + " in the sandbox"}))
+        sys.exit(0)
+    url = Path(url).as_uri()
+os.makedirs(os.path.dirname(a["png"]), exist_ok=True)
+with sync_playwright() as p:
+    browser = p.chromium.launch()
+    try:
+        page = browser.new_page(viewport={"width": a["width"], "height": a["height"]})
+        try:
+            page.goto(url, wait_until="load", timeout=45000)
+        except Exception as e:
+            print(json.dumps({"error": str(e).splitlines()[0]}))
+            sys.exit(0)
+        try:
+            page.wait_for_load_state("networkidle", timeout=3000)
+        except Exception:
+            pass
+        if a["wait_ms"]:
+            page.wait_for_timeout(a["wait_ms"])
+        shot = {}
+        height, cut = a["height"], False
+        if a["full_page"]:
+            full = int(page.evaluate("Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)"))
+            height, cut = min(max(full, a["height"]), a["max_height"]), full > a["max_height"]
+            shot = {"full_page": True, "clip": {"x": 0, "y": 0, "width": a["width"], "height": height}}
+        page.screenshot(path=a["png"], **shot)
+        view = a["png"]
+        if os.path.getsize(view) > a["max_png"]:
+            view = a["view"]
+            page.screenshot(path=view, type="jpeg", quality=70, **shot)
+        out = {"url": page.url, "title": page.title(), "width": a["width"], "height": height, "cut": cut,
+               "png_bytes": os.path.getsize(a["png"]), "view": view}
+    finally:
+        browser.close()
+print(json.dumps(out))
+`;
+
+const TOOLS: Tool[] = [
+  {
+    name: "sandbox_templates",
+    title: "List sandbox templates",
+    description: "Lists the built-in templates a sandbox can start from, with what each has installed.",
+    properties: {},
+    required: [],
+    annotations: { readOnlyHint: true, openWorldHint: true },
+    async run(_a, s) {
+      const ts = await s.sdk().templates();
+      const sized = (t: { memory_mb?: number; cpus?: number }) => (t.memory_mb ? `; ${t.memory_mb} MB and ${t.cpus} CPU${t.cpus === 1 ? "" : "s"} unless asked otherwise` : "");
+      return ts.map((t) => `- ${t.name}: ${t.description} (${t.image}${sized(t)})`).join("\n") || "No templates.";
+    },
+  },
+  {
+    name: "sandbox_create",
+    title: "Start a sandbox",
+    description:
+      "Starts a new sandbox (a throw-away Linux microVM, with no internet unless internet names websites) and waits until it runs, usually about a second. " +
+      "Give template for a built-in one, or image (and packages or build) for a custom one; a custom template's first start takes minutes, later ones a second. " +
+      "Answers its id, which the other tools take.",
+    properties: {
+      template: { type: "string", enum: ["python", "node", "base", "browser"], description: "A built-in template; browser has Chromium and Playwright for Python. Default python, unless image is given." },
+      image: { type: "string", description: "A custom template: any container image with a tag, for example docker.io/library/golang:1.24. It needs bash." },
+      packages: { type: "array", items: { type: "string" }, description: "A custom template: system packages installed into it (apt-get or dnf) when it is made." },
+      build: { type: "string", description: "A custom template: a shell script run once, with internet, when it is made (for example pip install some-package)." },
+      memory_mb: { type: "integer", enum: [512, 1024, 2048, 4096], description: "Memory. Default the template's: 512, and 2048 for browser (which needs 1024 or more)." },
+      cpus: { type: "integer", enum: [1, 2], description: "CPUs. Default the template's: 1, and 2 for browser." },
+      timeout_seconds: { type: "integer", minimum: 10, maximum: 3600, description: `How long it lives, in seconds. Default ${DEFAULT_TIMEOUT}.` },
+      internet: {
+        type: "array",
+        items: { type: "string" },
+        description:
+          "Websites it may reach, by name: pypi.org (that name only), *.github.com (its subdomains, not github.com itself) or * (every website); at most 100, no IP addresses. " +
+          "Default none: no internet. Only machines whose owner allows it give sandboxes the internet.",
+      },
+    },
+    required: [],
+    annotations: { openWorldHint: true },
+    async run(a, s, signal) {
+      const image = str(a, "image");
+      if (image && str(a, "template")) throw new ToolError("give template or image, not both");
+      if (!image && (a.packages !== undefined || a.build !== undefined)) throw new ToolError("packages and build are for a custom template: give image too");
+      const sb = await s.sdk().create(
+        {
+          ...(image ? { image } : { template: (str(a, "template") ?? "python") as SandboxTemplateName }),
+          ...(Array.isArray(a.packages) ? { packages: a.packages as string[] } : {}),
+          ...(str(a, "build") !== undefined ? { build: str(a, "build") } : {}),
+          ...(num(a, "memory_mb") !== undefined ? { memoryMb: num(a, "memory_mb") } : {}),
+          ...(num(a, "cpus") !== undefined ? { cpus: num(a, "cpus") } : {}),
+          timeoutSeconds: num(a, "timeout_seconds") ?? DEFAULT_TIMEOUT,
+          metadata: { client: SERVER_NAME },
+          ...(Array.isArray(a.internet) && a.internet.length ? { internet: { allow: a.internet as string[] } } : {}),
+        },
+        { wait: false, signal },
+      );
+      s.made.add(sb.id);
+      s.boxes.set(sb.id, sb);
+      const started = await waitFor(sb, CREATE_WAIT_MS, signal);
+      if (!started) return `${describe(sb.data)}\nIt is still starting (a custom template's first start makes the template). Call sandbox_status with wait_seconds to wait for it.`;
+      return `${describe(sb.data)}\nFiles go in /work.${sb.data.internet ? "" : " It has no internet."} End it with sandbox_end when you are done.`;
+    },
+  },
+  {
+    name: "sandbox_status",
+    title: "Look at a sandbox",
+    description: "Says how a sandbox is: starting (and how far), running (and when it ends), ended or failed. With wait_seconds, waits that long for a starting one to run.",
+    properties: {
+      sandbox_id: id,
+      wait_seconds: { type: "integer", minimum: 0, maximum: MAX_STATUS_WAIT, description: "Wait up to this long for it to run. Default 0." },
+    },
+    required: ["sandbox_id"],
+    annotations: { readOnlyHint: true, openWorldHint: true },
+    async run(a, s, signal) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      await sb.refresh();
+      const wait = num(a, "wait_seconds") ?? 0;
+      if (wait > 0 && sb.state === "starting") await waitFor(sb, wait * 1000, signal);
+      return describe(sb.data);
+    },
+  },
+  {
+    name: "sandbox_list",
+    title: "List sandboxes",
+    description: "Lists your sandboxes that run or start; with all, also those that ended in the last 24 hours.",
+    properties: { all: { type: "boolean", description: "Also those that ended. Default false." } },
+    required: [],
+    annotations: { readOnlyHint: true, openWorldHint: true },
+    async run(a, s) {
+      const list = await s.sdk().list({ all: a.all === true });
+      if (!list.length) return a.all === true ? "No sandboxes in the last 24 hours." : "No sandboxes run now.";
+      return list.map((d) => describe(d).replace(/\n/g, "; ")).join("\n");
+    },
+  },
+  {
+    name: "sandbox_exec",
+    title: "Run a command in a sandbox",
+    description:
+      "Runs a shell command (bash -c) in a sandbox and answers its exit code, output and errors. It runs as root in /work unless cwd says otherwise. " +
+      "Long output is cut: write it to a file and read parts of it.",
+    properties: {
+      sandbox_id: id,
+      command: { type: "string", description: "The command, for example: python3 analyse.py data.csv" },
+      cwd: { type: "string", description: "The folder it runs in. Default /work." },
+      timeout_seconds: { type: "integer", minimum: 1, maximum: 3600, description: "Its time limit. Default 60, at most the sandbox's time left." },
+      env: { type: "object", additionalProperties: { type: "string" }, description: "Environment variables for it." },
+      stdin: { type: "string", description: "Given to it on its standard input." },
+    },
+    required: ["sandbox_id", "command"],
+    annotations: { openWorldHint: true },
+    async run(a, s, signal) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      const r = await sb.exec(str(a, "command") ?? "", {
+        ...(str(a, "cwd") !== undefined ? { cwd: str(a, "cwd") } : {}),
+        ...(num(a, "timeout_seconds") !== undefined ? { timeoutSeconds: num(a, "timeout_seconds") } : {}),
+        ...(a.env !== undefined ? { env: a.env as Record<string, string> } : {}),
+        ...(str(a, "stdin") !== undefined ? { stdin: str(a, "stdin") } : {}),
+        signal,
+      });
+      return outcome(r);
+    },
+  },
+  {
+    name: "sandbox_run_code",
+    title: "Run code in a sandbox",
+    description:
+      "Saves code as a script in the sandbox and runs it (python3, node or bash) in /work, answering its exit code, output and errors. " +
+      "Easier than sandbox_exec for more than one line: nothing needs quoting. The python template has python, the node template node, and every template bash.",
+    properties: {
+      sandbox_id: id,
+      language: { type: "string", enum: ["python", "node", "bash"], description: "The language of code." },
+      code: { type: "string", description: "The whole script." },
+      timeout_seconds: { type: "integer", minimum: 1, maximum: 3600, description: "Its time limit. Default 60, at most the sandbox's time left." },
+    },
+    required: ["sandbox_id", "language", "code"],
+    annotations: { openWorldHint: true },
+    async run(a, s, signal) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      const lang = str(a, "language") ?? "python";
+      const [ext, program] = lang === "node" ? ["mjs", "node"] : lang === "bash" ? ["sh", "bash"] : ["py", "python3"];
+      const path = `${RUNS_DIR}/run-${++s.runs}.${ext}`;
+      await sb.files.write(path, str(a, "code") ?? "", { signal });
+      const r = await sb.exec([program, path], {
+        cwd: "/work",
+        ...(num(a, "timeout_seconds") !== undefined ? { timeoutSeconds: num(a, "timeout_seconds") } : {}),
+        signal,
+      });
+      return `${outcome(r)}\n(The script is saved as ${path}.)`;
+    },
+  },
+  {
+    name: "sandbox_screenshot",
+    title: "See a web page",
+    description:
+      "Opens a web page in Chromium in a browser sandbox (sandbox_create with template browser) and answers a picture of it, to see how it looks. " +
+      "url is a website the sandbox may reach (sandbox_create's internet), a server running in the sandbox (http://localhost:8000) or an HTML file in it (/work/index.html). " +
+      "The picture is saved in the sandbox too, for sandbox_download.",
+    properties: {
+      sandbox_id: id,
+      url: { type: "string", description: "https://example.com, http://localhost:3000, or a file in the sandbox such as /work/index.html (a relative path is under /work)." },
+      width: { type: "integer", minimum: 320, maximum: 3840, description: "The window's width in pixels. Default 1280." },
+      height: { type: "integer", minimum: 240, maximum: 2160, description: "The window's height in pixels. Default 800." },
+      full_page: { type: "boolean", description: `The whole page, not only the window, up to ${SHOT_HEIGHT} pixels high. Default false.` },
+      wait_ms: { type: "integer", minimum: 0, maximum: 30_000, description: "Wait this long after the page has loaded, for pages that draw late. Default 0." },
+      save_as: { type: "string", description: "Where the picture goes in the sandbox. Default /work/screenshot-N.png." },
+    },
+    required: ["sandbox_id", "url"],
+    annotations: { openWorldHint: true },
+    async run(a, s, signal) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      const n = ++s.shots;
+      const png = inBox(str(a, "save_as") ?? `screenshot-${n}.png`);
+      const script = `${RUNS_DIR}/screenshot.py`;
+      await sb.files.write(script, SHOT_SCRIPT, { signal });
+      const settings = {
+        url: pageOf(str(a, "url") ?? ""),
+        png,
+        view: `${RUNS_DIR}/screenshot-${n}.jpg`,
+        width: num(a, "width") ?? 1280,
+        height: num(a, "height") ?? 800,
+        full_page: a.full_page === true,
+        wait_ms: num(a, "wait_ms") ?? 0,
+        max_height: SHOT_HEIGHT,
+        max_png: SHOT_INLINE,
+      };
+      const r = await sb.exec(["python3", script], { stdin: JSON.stringify(settings), cwd: "/work", timeoutSeconds: 120, signal });
+      let out: { error?: string; url: string; title: string; width: number; height: number; cut: boolean; png_bytes: number; view: string } | undefined;
+      try {
+        out = JSON.parse(r.stdout.trim().split("\n").pop() ?? "");
+      } catch {
+        out = undefined;
+      }
+      if (!out) {
+        if (/No module named .?playwright/.test(r.stderr)) throw new ToolError("sandbox_screenshot needs a sandbox of the browser template, which has Chromium: start one with sandbox_create's template browser");
+        throw new ToolError(`the screenshot failed (exit code ${r.exitCode}${r.timedOut ? ", out of time" : ""}): ${clip((r.stderr || r.stdout || r.error || "no output").trim(), 2000)}`);
+      }
+      if (out.error) {
+        await sb.refresh().catch(() => undefined);
+        throw new ToolError(pageProblem(out.error, sb.data));
+      }
+      const bytes = await sb.files.read(out.view, { signal });
+      const text =
+        `Screenshot of ${out.url}${out.title ? ` ("${out.title}")` : ""}, ${out.width}x${out.height} pixels${out.cut ? `, cut at ${SHOT_HEIGHT} pixels high` : ""}. ` +
+        `Saved in the sandbox as ${png} (${size(out.png_bytes)}).`;
+      return [
+        { type: "text", text },
+        { type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: out.view.endsWith(".jpg") ? "image/jpeg" : "image/png" },
+      ];
+    },
+  },
+  {
+    name: "sandbox_write_file",
+    title: "Write a file in a sandbox",
+    description: "Writes a text file in a sandbox, making its folders; a relative path is under /work. To send a file from this computer, use sandbox_upload.",
+    properties: {
+      sandbox_id: id,
+      path: { type: "string", description: "Where, for example analyse.py or /work/data/input.json." },
+      content: { type: "string", description: "The file's whole text." },
+      executable: { type: "boolean", description: "Make it executable (mode 755). Default false." },
+    },
+    required: ["sandbox_id", "path", "content"],
+    annotations: { idempotentHint: true, openWorldHint: true },
+    async run(a, s, signal) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      const path = str(a, "path") ?? "";
+      const content = str(a, "content") ?? "";
+      await sb.files.write(path, content, { ...(a.executable === true ? { mode: 0o755 } : {}), signal });
+      return `Wrote ${inBox(path)} (${Buffer.byteLength(content)} bytes).`;
+    },
+  },
+  {
+    name: "sandbox_read_file",
+    title: "Read a file in a sandbox",
+    description: "Reads a text file from a sandbox; a relative path is under /work. A binary file is not shown: use sandbox_download for it.",
+    properties: {
+      sandbox_id: id,
+      path: { type: "string", description: "The file, for example out.txt or /work/results/summary.csv." },
+      max_chars: { type: "integer", minimum: 100, maximum: 500_000, description: `At most this many characters are shown, from its start and its end. Default ${MAX_READ}.` },
+    },
+    required: ["sandbox_id", "path"],
+    annotations: { readOnlyHint: true, openWorldHint: true },
+    async run(a, s, signal) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      const path = str(a, "path") ?? "";
+      const bytes = await sb.files.read(path, { signal });
+      const text = asText(bytes);
+      if (text === undefined) return `${inBox(path)} is a binary file of ${bytes.length} bytes: use sandbox_download to save it on this computer.`;
+      if (!text) return `${inBox(path)} is empty.`;
+      return clip(text, num(a, "max_chars") ?? MAX_READ);
+    },
+  },
+  {
+    name: "sandbox_list_files",
+    title: "List files in a sandbox",
+    description: "Lists what is in a folder of a sandbox (default /work).",
+    properties: { sandbox_id: id, path: { type: "string", description: "The folder. Default /work." } },
+    required: ["sandbox_id"],
+    annotations: { readOnlyHint: true, openWorldHint: true },
+    async run(a, s) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      const path = inBox(str(a, "path") ?? "/work");
+      const entries = await sb.files.list(path);
+      if (!entries.length) return `${path} is empty.`;
+      return [`${path}:`, ...entries.map((e) => (e.type === "dir" ? `  ${e.name}/` : `  ${e.name}  ${e.type === "file" ? size(e.size) : e.type}`))].join("\n");
+    },
+  },
+  {
+    name: "sandbox_upload",
+    title: "Upload a file to a sandbox",
+    description: "Copies a file from this computer into a sandbox (at most 100 MiB). Without path it goes to /work under its own name.",
+    properties: {
+      sandbox_id: id,
+      local_path: { type: "string", description: "The file on this computer; best an absolute path." },
+      path: { type: "string", description: "Where in the sandbox. Default /work/<its name>." },
+    },
+    required: ["sandbox_id", "local_path"],
+    annotations: { idempotentHint: true, openWorldHint: true },
+    async run(a, s, signal) {
+      const local = resolve(str(a, "local_path") ?? "");
+      const st = await stat(local).catch(() => undefined);
+      if (!st) throw new ToolError(`there is no file ${local} on this computer`);
+      if (!st.isFile()) throw new ToolError(`${local} is not a file: upload its files one by one, or a zip of them`);
+      if (st.size > MAX_UPLOAD) throw new ToolError(`${local} is ${size(st.size)}: a file can be at most 100 MiB`);
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      const path = inBox(str(a, "path") ?? local.split(/[\\/]/).pop() ?? "upload");
+      await sb.files.write(path, await readFile(local), { signal });
+      return `Uploaded ${local} (${size(st.size)}) to ${path}.`;
+    },
+  },
+  {
+    name: "sandbox_download",
+    title: "Download a file from a sandbox",
+    description: "Copies a file from a sandbox to this computer, making its folders. It does not replace a file there unless overwrite is true.",
+    properties: {
+      sandbox_id: id,
+      path: { type: "string", description: "The file in the sandbox; a relative path is under /work." },
+      local_path: { type: "string", description: "Where on this computer; best an absolute path." },
+      overwrite: { type: "boolean", description: "Replace a file already there. Default false." },
+    },
+    required: ["sandbox_id", "path", "local_path"],
+    annotations: { openWorldHint: true },
+    async run(a, s, signal) {
+      const local = resolve(str(a, "local_path") ?? "");
+      const there = await stat(local).catch(() => undefined);
+      if (there?.isDirectory()) throw new ToolError(`${local} is a folder: give the file's whole path`);
+      if (there && a.overwrite !== true) throw new ToolError(`${local} already exists: give another local_path, or overwrite true to replace it`);
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      const path = str(a, "path") ?? "";
+      const bytes = await sb.files.read(path, { signal });
+      await mkdir(dirname(local), { recursive: true });
+      await writeFile(local, bytes);
+      return `Saved ${inBox(path)} (${size(bytes.length)}) as ${local}.`;
+    },
+  },
+  {
+    name: "sandbox_set_timeout",
+    title: "Change a sandbox's time",
+    description: "Changes when a running sandbox ends: timeout_seconds from now.",
+    properties: { sandbox_id: id, timeout_seconds: { type: "integer", minimum: 10, maximum: 3600, description: "Seconds from now." } },
+    required: ["sandbox_id", "timeout_seconds"],
+    annotations: { idempotentHint: true, openWorldHint: true },
+    async run(a, s) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      return describe(await sb.setTimeout(num(a, "timeout_seconds") ?? DEFAULT_TIMEOUT));
+    },
+  },
+  {
+    name: "sandbox_set_internet",
+    title: "Change a sandbox's internet",
+    description:
+      "Changes the websites a running sandbox may reach, at once: names such as pypi.org, *.github.com (its subdomains, not github.com itself), or * for every website; [] cuts it off. " +
+      "Only a machine whose owner allows it gives sandboxes the internet: if this one doesn't, start a new sandbox with sandbox_create's internet.",
+    properties: {
+      sandbox_id: id,
+      allow: { type: "array", items: { type: "string" }, description: "Every website it may reach from now on, by name; [] for none." },
+    },
+    required: ["sandbox_id", "allow"],
+    annotations: { idempotentHint: true, openWorldHint: true },
+    async run(a, s) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      const d = await sb.setInternet(a.allow as string[]);
+      return d.internet ? describe(d) : `${describe(d)}\nIt has no internet now.`;
+    },
+  },
+  {
+    name: "sandbox_end",
+    title: "End a sandbox",
+    description: "Ends a sandbox at once. Its files are gone, so download what you need first.",
+    properties: { sandbox_id: id },
+    required: ["sandbox_id"],
+    annotations: { destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    async run(a, s) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      await sb.kill();
+      s.made.delete(sb.id);
+      return `Ended ${sb.id}.`;
+    },
+  },
+];
+
+/** The sandboxes this server knows of, while it runs. */
+class Session {
+  /** Those it started: ended when it stops. */
+  readonly made = new Set<string>();
+  readonly boxes = new Map<string, Sandbox>();
+  runs = 0;
+  shots = 0;
+  readonly #api: Sandboxes | undefined;
+
+  constructor(api: Sandboxes | undefined) {
+    this.#api = api;
+  }
+
+  sdk(): Sandboxes {
+    if (!this.#api) throw new ToolError(`${SERVER_NAME} has no sandbox key: set MESHLY_SANDBOX_KEY to a key (sbk_...) from the dashboard's Sandboxes page, then restart it`);
+    return this.#api;
+  }
+
+  async box(sandboxId: string): Promise<Sandbox> {
+    let sb = this.boxes.get(sandboxId);
+    if (!sb) {
+      sb = await this.sdk().get(sandboxId);
+      this.boxes.set(sandboxId, sb);
+    }
+    return sb;
+  }
+}
+
+/** Waits until it runs, up to ms: false if it still starts. Throws if it failed or ended. */
+async function waitFor(sb: Sandbox, ms: number, signal: AbortSignal): Promise<boolean> {
+  try {
+    await sb.waitUntilRunning({ timeoutMs: ms, signal });
+    return true;
+  } catch (e) {
+    if (e instanceof SandboxError && e.code === "timeout") return false;
+    throw e;
+  }
+}
+
+function describe(d: SandboxData): string {
+  const what = `${d.template === "custom" ? d.image : d.template}, ${d.memory_mb} MB, ${d.cpus} CPU${d.cpus === 1 ? "" : "s"}`;
+  const lines = [`Sandbox ${d.id} (${what}) is ${d.state}.`];
+  if (d.state === "starting" && d.progress) lines.push(`Step: ${d.progress.step}, ${d.progress.percent}%${d.progress.detail ? ` (${d.progress.detail})` : ""}.`);
+  if (d.state === "running" && d.expires_at) {
+    const left = Math.max(0, Math.round((Date.parse(d.expires_at) - Date.now()) / 1000));
+    lines.push(`It ends in ${left >= 120 ? `${Math.round(left / 60)} minutes` : `${left} seconds`} unless its time is changed.`);
+  }
+  if (d.state === "ended") lines.push(d.end_reason === "timeout" ? "Its time ran out." : "It was ended.");
+  if (d.error) lines.push(`Why: ${d.error}`);
+  if (d.internet && (d.state === "running" || d.state === "starting")) {
+    lines.push(d.internet.allow.includes("*") ? "It may reach every website." : `It may reach these websites: ${d.internet.allow.join(", ")}.`);
+    if (d.internet.blocked?.length) lines.push(`Names its filter turned away lately (not in its list, or with only private addresses): ${d.internet.blocked.join(", ")}.`);
+  }
+  return lines.join("\n");
+}
+
+/** Why a page did not open, and what to do about it. */
+function pageProblem(error: string, d: SandboxData): string {
+  if (!/ERR_NAME_NOT_RESOLVED|ERR_NAME_RESOLUTION_FAILED/.test(error)) return `the page did not open: ${error}`;
+  if (!d.internet) return `the page did not open: ${error}. This sandbox has no internet: give it the website's name with sandbox_set_internet`;
+  if (d.internet.allow.includes("*")) return `the page did not open: ${error}. The website's name was not found`;
+  return `the page did not open: ${error}. This sandbox may reach only ${d.internet.allow.join(", ")}: add the website's name with sandbox_set_internet`;
+}
+
+function outcome(r: { exitCode: number; stdout: string; stderr: string; stdoutTruncated: boolean; stderrTruncated: boolean; timedOut: boolean; durationMs: number; error?: string }): string {
+  const head = r.error
+    ? `The connection to the command was lost: ${r.error}. It may have run.`
+    : r.timedOut
+      ? `It ran out of time after ${(r.durationMs / 1000).toFixed(1)} s and was stopped (exit code ${r.exitCode}).`
+      : `Exit code ${r.exitCode} (${(r.durationMs / 1000).toFixed(2)} s).`;
+  const part = (name: string, text: string, max: number, dropped: boolean) =>
+    text ? `--- ${name} ---\n${clip(text, max)}${dropped ? "\n[more than 1 MiB: the rest was dropped]" : ""}` : `--- ${name}: empty ---`;
+  return [head, part("stdout", r.stdout, MAX_STDOUT, r.stdoutTruncated), part("stderr", r.stderr, MAX_STDERR, r.stderrTruncated)].join("\n");
+}
+
+/** At most max characters: its start and its end, with how much was cut between. */
+export function clip(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const head = Math.floor(max * 0.6);
+  const tail = max - head;
+  return `${text.slice(0, head)}\n[... ${text.length - max} characters cut; write the output to a file and read parts of it ...]\n${text.slice(-tail)}`;
+}
+
+/** UTF-8 text, or undefined for a binary file. */
+function asText(bytes: Uint8Array): string | undefined {
+  if (bytes.subarray(0, 8192).includes(0)) return undefined;
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
+function size(n: number): string {
+  if (n < 1024) return `${n} bytes`;
+  if (n < 1 << 20) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1 << 20)).toFixed(1)} MiB`;
+}
+
+/** What to do next, by the API's error code. */
+const HINTS: Record<string, string> = {
+  unauthorized: "The sandbox key is wrong or was deleted: make a new one on the dashboard's Sandboxes page and set MESHLY_SANDBOX_KEY",
+  not_found: "Check the sandbox's id with sandbox_list, or the path with sandbox_list_files",
+  not_ready: "It is still starting: call sandbox_status with wait_seconds",
+  gone: "This sandbox has ended and its files are gone: start a new one with sandbox_create",
+  no_capacity: "No machine has room for it now: try again in a minute, or with less memory",
+  unavailable: "No machine can run it now; if this goes on, the platform's admin has to look at the sandbox machines",
+  no_credits: "The account has no credits left",
+  rate_limited: "Too many calls at once: wait a little and try again",
+  too_large: "A file can be at most 100 MiB",
+};
+
+function problem(e: unknown): string {
+  if (e instanceof ToolError) return e.message;
+  if (e instanceof SandboxError) {
+    // No machine that gives sandboxes the internet: the message says so, and room is not the problem.
+    const hint = e.code === "no_capacity" && /internet/.test(e.message) ? undefined : HINTS[e.code];
+    return `${e.message} (${e.code}${e.field ? `, ${e.field}` : ""})${hint ? `. ${hint}.` : ""}`;
+  }
+  if (e instanceof Error && (e.name === "AbortError" || e.name === "TimeoutError")) return "cancelled";
+  return e instanceof Error ? e.message : String(e);
+}
+
+/** Why args don't fit the tool's schema, or undefined when they do. */
+function check(tool: Tool, args: Args): string | undefined {
+  for (const k of tool.required) if (args[k] === undefined || args[k] === null) return `${k} is needed`;
+  for (const [k, v] of Object.entries(args)) {
+    const p = tool.properties[k];
+    if (!p) return `${tool.name} takes no ${k}; it takes ${Object.keys(tool.properties).join(", ") || "nothing"}`;
+    if (v === undefined || v === null) continue;
+    switch (p.type) {
+      case "string":
+        if (typeof v !== "string") return `${k} must be a string`;
+        if (p.enum && !p.enum.includes(v)) return `${k} must be one of ${p.enum.join(", ")}`;
+        break;
+      case "integer":
+        if (typeof v !== "number" || !Number.isInteger(v)) return `${k} must be a whole number`;
+        if (p.enum && !p.enum.includes(v)) return `${k} must be one of ${p.enum.join(", ")}`;
+        if (p.minimum !== undefined && v < p.minimum) return `${k} must be at least ${p.minimum}`;
+        if (p.maximum !== undefined && v > p.maximum) return `${k} must be at most ${p.maximum}`;
+        break;
+      case "boolean":
+        if (typeof v !== "boolean") return `${k} must be true or false`;
+        break;
+      case "array":
+        if (!Array.isArray(v) || !v.every((x) => typeof x === "string")) return `${k} must be a list of strings`;
+        break;
+      case "object":
+        if (typeof v !== "object" || Array.isArray(v) || !Object.values(v).every((x) => typeof x === "string")) return `${k} must be an object of strings`;
+        break;
+    }
+  }
+  return undefined;
+}
+
+export interface ServeOptions {
+  input: Readable;
+  output: Writable;
+  /** The sandbox API; without it every tool says to set MESHLY_SANDBOX_KEY. */
+  api?: Sandboxes;
+  /** Where its own messages go (stderr): never the output, which carries MCP. */
+  log?: (message: string) => void;
+}
+
+type Id = string | number;
+type Message = { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown };
+
+const rpcError = (id: Id | null, code: number, message: string) => ({ jsonrpc: "2.0", id, error: { code, message } });
+
+/**
+ * Serves MCP on input and output until input ends, then ends the sandboxes it
+ * started that still run and resolves.
+ */
+export async function serve(o: ServeOptions): Promise<void> {
+  const s = new Session(o.api);
+  const log = o.log ?? (() => {});
+  const running = new Map<Id, AbortController>();
+  const inflight = new Set<Promise<void>>();
+  const send = (m: unknown) => {
+    if (o.output.writable) o.output.write(JSON.stringify(m) + "\n");
+  };
+
+  async function one(m: Message): Promise<unknown> {
+    const hasId = typeof m?.id === "string" || typeof m?.id === "number";
+    const rid = hasId ? (m.id as Id) : null;
+    if (typeof m !== "object" || m === null || m.jsonrpc !== "2.0") return hasId ? rpcError(rid, -32600, "not a JSON-RPC 2.0 message") : undefined;
+    if (typeof m.method !== "string") return undefined; // a response: it sends no requests, so none is awaited
+    const params = (typeof m.params === "object" && m.params !== null ? m.params : {}) as Record<string, unknown>;
+    if (!hasId) {
+      if (m.method === "notifications/cancelled") running.get(params.requestId as Id)?.abort();
+      return undefined;
+    }
+    const ok = (result: unknown) => ({ jsonrpc: "2.0", id: rid, result });
+    switch (m.method) {
+      case "initialize": {
+        const asked = typeof params.protocolVersion === "string" ? params.protocolVersion : "";
+        return ok({
+          protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: SERVER_NAME, title: "Meshly sandboxes", version: VERSION },
+          instructions: INSTRUCTIONS,
+        });
+      }
+      case "ping":
+        return ok({});
+      case "tools/list":
+        return ok({
+          tools: TOOLS.map((t) => ({
+            name: t.name,
+            title: t.title,
+            description: t.description,
+            inputSchema: { type: "object", properties: t.properties, required: t.required, additionalProperties: false },
+            annotations: { title: t.title, ...t.annotations },
+          })),
+        });
+      case "tools/call": {
+        const tool = TOOLS.find((t) => t.name === params.name);
+        if (!tool) return rpcError(rid, -32602, `there is no tool ${String(params.name)}`);
+        const raw = params.arguments ?? {};
+        if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return ok({ content: [{ type: "text", text: "the arguments must be an object" }], isError: true });
+        const args = raw as Args;
+        const bad = check(tool, args);
+        if (bad) return ok({ content: [{ type: "text", text: bad }], isError: true });
+        const ctl = new AbortController();
+        running.set(rid as Id, ctl);
+        try {
+          const out = await tool.run(args, s, ctl.signal);
+          return ok({ content: typeof out === "string" ? [{ type: "text", text: out }] : out });
+        } catch (e) {
+          if (ctl.signal.aborted) return undefined; // cancelled: MCP sends no answer then
+          log(`${SERVER_NAME}: ${tool.name}: ${problem(e)}`);
+          return ok({ content: [{ type: "text", text: problem(e) }], isError: true });
+        } finally {
+          running.delete(rid as Id);
+        }
+      }
+      default:
+        return rpcError(rid, -32601, `there is no method ${m.method}`);
+    }
+  }
+
+  async function handle(line: string): Promise<void> {
+    let msg: unknown;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return send(rpcError(null, -32700, "not JSON"));
+    }
+    if (Array.isArray(msg)) {
+      // A batch (MCP 2025-03-26): the answers go back together.
+      const replies = (await Promise.all(msg.map((m) => one(m as Message)))).filter((r) => r !== undefined);
+      if (replies.length) send(replies);
+      return;
+    }
+    const reply = await one(msg as Message);
+    if (reply !== undefined) send(reply);
+  }
+
+  const lines = createInterface({ input: o.input, crlfDelay: Infinity });
+  for await (const line of lines) {
+    if (!line.trim()) continue;
+    const p = handle(line).catch((e) => log(`${SERVER_NAME}: ${problem(e)}`));
+    inflight.add(p);
+    void p.finally(() => inflight.delete(p));
+  }
+
+  // Input ended: the agent has gone. Stop what runs, then end what it started.
+  for (const ctl of running.values()) ctl.abort();
+  await Promise.allSettled(inflight);
+  const left = [...s.made].filter((sid) => {
+    const st = s.boxes.get(sid)?.state;
+    return st === "running" || st === "starting" || st === undefined;
+  });
+  if (left.length && o.api) {
+    const api = o.api;
+    const ends = left.map(async (sid) => {
+      await (s.boxes.get(sid) ?? (await api.get(sid))).kill();
+      log(`${SERVER_NAME}: ended ${sid}, which it started`);
+    });
+    await Promise.race([Promise.allSettled(ends), new Promise((r) => setTimeout(r, 10_000).unref())]);
+  }
+}
