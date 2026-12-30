@@ -54,6 +54,23 @@ export interface SandboxData {
   metadata?: Record<string, string>;
   /** Its internet, when it has some: the websites it may reach, and the last names it asked for that were turned away. */
   internet?: { allow: string[]; blocked?: string[] };
+  /** Its shared ports' links (preview(); decision 0062). */
+  previews?: SandboxPreview[];
+}
+
+/**
+ * A shared port of a sandbox and its link (decision 0062): anyone with the
+ * link can open the website or API that listens on that port inside it,
+ * while it runs.
+ */
+export interface SandboxPreview {
+  port: number;
+  /** The link, such as https://5173-sbx....meshlycloud.com/. Not to be guessed: share it with whoever should see the site. */
+  url: string;
+  /** A dev server: it sees localhost:PORT as the host it was asked for. */
+  dev?: boolean;
+  /** Only these addresses or ranges may open it; none: anyone with the link. */
+  allow?: string[];
 }
 
 export interface SandboxTemplate {
@@ -150,6 +167,20 @@ export interface ExecResult {
 }
 
 /** An address for a terminal into a sandbox (Sandbox.terminal). */
+export interface PreviewOptions {
+  /**
+   * A dev server (Vite, webpack) that answers only localhost: it sees
+   * localhost:PORT as the host it was asked for. Default false.
+   */
+  dev?: boolean;
+  /**
+   * Only these addresses or ranges (such as "203.0.113.0/24") may open it;
+   * an empty list: anyone with the link. Left out: as it was. Only on a
+   * platform that knows its visitors' addresses (not_supported otherwise).
+   */
+  allow?: string[];
+}
+
 export interface SandboxTerminal {
   /** The wss:// address of its WebSocket, with a ticket that works once. */
   url: string;
@@ -565,6 +596,41 @@ export class Sandbox {
     });
     const r = (await res.json()) as { url: string; expires_at: string };
     return { url: r.url, expiresAt: r.expires_at };
+  }
+
+  /**
+   * Shares a port: a link that opens the website or API listening on it
+   * inside the sandbox, from any browser (decision 0062). Start the program
+   * first, listening on 0.0.0.0 or localhost. The link works while the
+   * sandbox runs (paused, its visitors see a page that says so), and goes
+   * when the sandbox ends or closePreview() is called. Sharing a shared port
+   * again keeps its link and changes its options. At most 10 per sandbox.
+   * It fails with not_supported where the platform or the sandbox's machine
+   * can't carry previews.
+   */
+  async preview(port: number, options: PreviewOptions = {}): Promise<SandboxPreview> {
+    const res = await this.#api.call({
+      method: "POST",
+      path: `/sandboxes/${enc(this.id)}/previews`,
+      json: { port, dev: options.dev ?? false, allow: options.allow },
+      retry: "always",
+    });
+    return (await res.json()) as SandboxPreview;
+  }
+
+  /** Its shared ports and their links. */
+  async previews(): Promise<SandboxPreview[]> {
+    const res = await this.#api.call({ method: "GET", path: `/sandboxes/${enc(this.id)}/previews`, retry: "always" });
+    return ((await res.json()) as { previews: SandboxPreview[] }).previews;
+  }
+
+  /** Stops sharing a port: its link stops working at once. Closing a port that isn't shared is fine. */
+  async closePreview(port: number): Promise<void> {
+    try {
+      await this.#api.call({ method: "DELETE", path: `/sandboxes/${enc(this.id)}/previews/${port}`, retry: "always" });
+    } catch (error) {
+      if (!(error instanceof SandboxError) || error.code !== "not_found") throw error;
+    }
   }
 
   /**

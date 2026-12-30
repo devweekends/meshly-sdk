@@ -29,6 +29,7 @@ Start one with sandbox_create. The templates are python (Python 3.12 with numpy,
 Run shell commands with sandbox_exec, or a whole script with sandbox_run_code. Commands run as root in /work.
 A sandbox has no internet unless sandbox_create's internet names the websites it may reach: pypi.org, *.github.com (its subdomains) or * for every website. Change them on a running sandbox with sandbox_set_internet. Without them, pip install, npm install and downloads fail: use what its template has, or make a custom one with sandbox_create's image and packages (installed once, with internet, when the template is made).
 To see a web page, start a browser sandbox and call sandbox_screenshot with its address: a website the sandbox may reach, a server running in the sandbox (http://localhost:8000) or an HTML file in it. It answers the picture. To click, type or read a page, run a Playwright for Python script in the browser sandbox with sandbox_run_code.
+To show the person a website or app that runs in a sandbox, start its server in the background with its output going to a file (for example: nohup python3 -m http.server 8000 > /tmp/web.log 2>&1 &), then call sandbox_preview with its port: it answers a link anyone can open in a browser while the sandbox runs.
 Move files from and to this computer with sandbox_upload and sandbox_download, or write and read text files with sandbox_write_file and sandbox_read_file.
 Every minute a sandbox runs costs credits: end it with sandbox_end when the task is done. It also ends when its time runs out (sandbox_create's timeout_seconds, changed with sandbox_set_timeout) and when this server stops.
 To keep a sandbox for later without paying for its CPUs, pause it with sandbox_pause: its machine saves it, and sandbox_resume carries on where it was, with the programs it ran, even after this server restarts. A paused sandbox is kept 7 days.`;
@@ -491,6 +492,43 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "sandbox_preview",
+    title: "Share a sandbox's port as a link",
+    description:
+      "Gives a port of a running sandbox a link that anyone can open in a browser: the website or web API a program in the sandbox serves on that port. " +
+      "Start the program first, in the background with its output going to a file, listening on 0.0.0.0 or localhost. Give the link to the person to show them. " +
+      "dev: true for a dev server (Vite, webpack) that answers only localhost. The link works while the sandbox runs and goes when it ends; " +
+      "sharing the port again keeps the same link. At most 10 ports per sandbox.",
+    properties: {
+      sandbox_id: id,
+      port: { type: "integer", minimum: 1, maximum: 65535, description: "The port the program listens on inside the sandbox." },
+      dev: { type: "boolean", description: "A dev server that answers only localhost (Vite, webpack). Default false." },
+    },
+    required: ["sandbox_id", "port"],
+    annotations: { idempotentHint: true, openWorldHint: true },
+    async run(a, s) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      const p = await sb.preview(num(a, "port") ?? 0, { dev: a.dev === true });
+      return `Port ${p.port} of ${sb.id} is at ${p.url}${p.dev ? " (as a dev server: it sees localhost)" : ""}\nAnyone with this link can open it while the sandbox runs. If the page says nothing answers, start the program on port ${p.port} first.`;
+    },
+  },
+  {
+    name: "sandbox_close_preview",
+    title: "Stop sharing a sandbox's port",
+    description: "Takes a port's link away: it stops working at once.",
+    properties: {
+      sandbox_id: id,
+      port: { type: "integer", minimum: 1, maximum: 65535, description: "The shared port." },
+    },
+    required: ["sandbox_id", "port"],
+    annotations: { idempotentHint: true, openWorldHint: true },
+    async run(a, s) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      await sb.closePreview(num(a, "port") ?? 0);
+      return `Port ${num(a, "port")} of ${sb.id} is no longer shared.`;
+    },
+  },
+  {
     name: "sandbox_pause",
     title: "Pause a sandbox",
     description:
@@ -599,6 +637,8 @@ function describe(d: SandboxData): string {
       d.end_reason === "timeout" ? "Its time ran out." : d.end_reason === "paused_too_long" ? "It was paused for 7 days." : d.end_reason === "no_credits" ? "The account ran out of credits." : "It was ended.",
     );
   if (d.error) lines.push(`Why: ${d.error}`);
+  if (d.previews?.length && d.state !== "ended" && d.state !== "failed")
+    lines.push(`Shared ports: ${d.previews.map((p) => `${p.port} at ${p.url}`).join(", ")}.`);
   if (d.internet && (d.state === "running" || d.state === "starting")) {
     lines.push(d.internet.allow.includes("*") ? "It may reach every website." : `It may reach these websites: ${d.internet.allow.join(", ")}.`);
     if (d.internet.blocked?.length) lines.push(`Names its filter turned away lately (not in its list, or with only private addresses): ${d.internet.blocked.join(", ")}.`);

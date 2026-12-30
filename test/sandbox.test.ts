@@ -200,4 +200,27 @@ describe("Sandboxes", () => {
     await sb.kill();
     await assert.rejects(sb.setInternet(["pypi.org"]), isError(410, "gone"));
   });
+
+  it("shares a port as a preview link, and closes it", async () => {
+    const sb = await api.create({ template: "node" }, { wait: false });
+    await assert.rejects(sb.preview(5173), isError(409, "not_ready"));
+    await sb.waitUntilRunning();
+    const p = await sb.preview(5173);
+    assert.match(p.url, /^https:\/\/5173-sbx[a-z0-9]+\.preview\.test\/$/);
+    assert.equal(p.dev, undefined);
+    const again = await sb.preview(5173, { dev: true });
+    assert.deepEqual([again.url, again.dev], [p.url, true], "shared again: the same link, a dev server now");
+    await sb.preview(3000);
+    assert.deepEqual((await sb.previews()).map((x) => x.port), [5173, 3000]);
+    assert.equal((await sb.refresh()).previews?.length, 2, "the sandbox shows them");
+    await assert.rejects(sb.preview(0), isError(400, "invalid_request"));
+
+    await sb.pause();
+    assert.equal((await sb.previews()).length, 2, "a paused sandbox keeps its links");
+    await sb.closePreview(3000);
+    await sb.closePreview(3000); // closing a closed one is fine
+    assert.deepEqual((await sb.previews()).map((x) => x.port), [5173]);
+    await sb.kill();
+    await assert.rejects(sb.preview(5173), isError(410, "gone"));
+  });
 });

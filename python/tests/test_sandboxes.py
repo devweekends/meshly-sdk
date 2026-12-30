@@ -267,6 +267,36 @@ class SandboxesTest(unittest.TestCase):
             sb.resume()
         self.assertEqual((cm.exception.status, cm.exception.code), (410, "gone"))
 
+    def test_shares_a_port_as_a_preview_link_and_closes_it(self) -> None:
+        sb = self.api.create("slow", wait=False)
+        with self.assertRaises(SandboxError) as cm:
+            sb.preview(5173)
+        self.assertEqual((cm.exception.status, cm.exception.code), (409, "not_ready"))
+        sb.kill()
+        sb = self.api.create("node")
+        p = sb.preview(5173)
+        self.assertRegex(p.url, r"^https://5173-sbx[a-z0-9]+\.preview\.test/$")
+        self.assertEqual((p.port, p.dev, p.allow), (5173, False, ()))
+        again = sb.preview(5173, dev=True, allow=["203.0.113.7"])
+        self.assertEqual((again.url, again.dev, again.allow), (p.url, True, ("203.0.113.7",)))
+        self.assertEqual(self.fake.last_box()["previews"][0]["dev"], True)
+        sb.preview(3000)
+        self.assertEqual([x.port for x in sb.list_previews()], [5173, 3000])
+        sb.refresh()
+        self.assertEqual([x.port for x in sb.previews], [5173, 3000])
+        with self.assertRaises(SandboxError) as cm:
+            sb.preview(0)
+        self.assertEqual((cm.exception.status, cm.exception.code), (400, "invalid_request"))
+        sb.pause()
+        self.assertEqual(len(sb.list_previews()), 2)  # A paused sandbox keeps its links.
+        sb.close_preview(3000)
+        sb.close_preview(3000)  # Closing a closed one is fine.
+        self.assertEqual([x.port for x in sb.list_previews()], [5173])
+        sb.kill()
+        with self.assertRaises(SandboxError) as cm:
+            sb.preview(5173)
+        self.assertEqual((cm.exception.status, cm.exception.code), (410, "gone"))
+
     def test_lists_gets_and_tells_the_templates(self) -> None:
         a, b = self.api.create(), self.api.create()
         b.kill()

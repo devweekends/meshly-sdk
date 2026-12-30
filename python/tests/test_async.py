@@ -141,6 +141,17 @@ class AsyncSandboxesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((sb.state, sb.timeout_seconds), ("running", 600))
         await sb.kill()
 
+    async def test_shares_a_port_as_a_preview_link(self) -> None:
+        sb = await self.api.create("node")
+        p = await sb.preview(8000, dev=True)
+        self.assertTrue(p.url.startswith("https://8000-sbx") and p.dev)
+        self.assertEqual([x.url for x in await sb.list_previews()], [p.url])
+        await sb.refresh()
+        self.assertEqual(sb.previews, [p])
+        await sb.close_preview(8000)
+        self.assertEqual(await sb.list_previews(), [])
+        await sb.kill()
+
     async def test_gets_lists_and_tells_the_templates(self) -> None:
         sb = await self.api.create()
         self.assertEqual((await self.api.get(sb.id)).id, sb.id)

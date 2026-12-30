@@ -139,6 +139,8 @@ class Fake:
             return _empty(h, 204)
         if h.command == "POST" and rest in ("/pause", "/resume"):
             return self._pause(h, box, rest == "/pause", json.loads(raw) if raw else {})
+        if rest == "/previews" or rest.startswith("/previews/"):
+            return self._preview(h, data, rest, json.loads(raw) if raw else {})
         if data["state"] in ("pausing", "paused"):
             return _json(h, 409, {"error": "the sandbox is paused: resume it first", "code": "paused"})
         if data["state"] not in ("starting", "running"):
@@ -217,6 +219,41 @@ class Fake:
         if idem:
             self._by_idem[idem] = sid
         return _json(h, 201, data)
+
+    def _preview(self, h: BaseHTTPRequestHandler, data: Dict[str, Any], rest: str, b: Dict[str, Any]) -> None:
+        """Preview links (decision 0062): a paused sandbox keeps its links."""
+        if data["state"] not in ("starting", "running", "pausing", "paused"):
+            return _json(h, 410, {"error": "the sandbox has ended", "code": "gone"})
+        if data["state"] == "starting":
+            return _json(h, 409, {"error": "the sandbox is still starting", "code": "not_ready"})
+        previews = data.setdefault("previews", [])
+        if h.command == "GET":
+            return _json(h, 200, {"previews": previews})
+        if h.command == "DELETE":
+            for i, x in enumerate(previews):
+                if rest == f"/previews/{x['port']}":
+                    del previews[i]
+                    return _empty(h, 204)
+            return _json(h, 404, {"error": "this sandbox shares no such port", "code": "not_found"})
+        port = b.get("port")
+        if not isinstance(port, int) or not 1 <= port <= 65535:
+            return _json(h, 400, {"error": "a port is a number from 1 to 65535", "code": "invalid_request"})
+        x = next((y for y in previews if y["port"] == port), None)
+        if x is None:
+            if len(previews) >= 10:
+                return _json(h, 409, {"error": "a sandbox shares at most 10 ports", "code": "conflict"})
+            x = {"port": port, "url": f"https://{port}-sbx{len(self.boxes)}{len(previews)}abc.preview.test/"}
+            previews.append(x)
+        if b.get("dev"):
+            x["dev"] = True
+        else:
+            x.pop("dev", None)
+        if b.get("allow") is not None:
+            if b["allow"]:
+                x["allow"] = b["allow"]
+            else:
+                x.pop("allow", None)
+        return _json(h, 200, x)
 
     def _pause(self, h: BaseHTTPRequestHandler, box: Dict[str, Any], pause: bool, b: Dict[str, Any]) -> None:
         d = box["data"]

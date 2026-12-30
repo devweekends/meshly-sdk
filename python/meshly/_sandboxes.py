@@ -134,6 +134,31 @@ class SandboxTerminal:
 
 
 @dataclass(frozen=True)
+class Preview:
+    """A shared port of a sandbox and its link (Sandbox.preview, decision
+    0062): anyone with the link can open the website or API that listens on
+    that port inside it, while it runs."""
+
+    port: int
+    #: The link, such as https://5173-sbx....meshlycloud.com/. Not to be
+    #: guessed: share it with whoever should see the site.
+    url: str
+    #: A dev server: it sees localhost:PORT as the host it was asked for.
+    dev: bool = False
+    #: Only these addresses or ranges may open it; empty: anyone with the link.
+    allow: Tuple[str, ...] = ()
+
+    @staticmethod
+    def _of(d: Dict[str, Any]) -> "Preview":
+        return Preview(
+            port=int(d.get("port") or 0),
+            url=str(d.get("url", "")),
+            dev=bool(d.get("dev")),
+            allow=tuple(str(a) for a in d.get("allow") or ()),
+        )
+
+
+@dataclass(frozen=True)
 class Template:
     """A built-in template, with the size its sandboxes get unless they ask for another."""
 
@@ -490,6 +515,11 @@ class Sandbox:
         return list((self.data.get("internet") or {}).get("allow") or [])
 
     @property
+    def previews(self) -> List[Preview]:
+        """Its shared ports' links, as it was last seen (list_previews() asks again)."""
+        return [Preview._of(p) for p in self.data.get("previews") or ()]
+
+    @property
     def metadata(self) -> Dict[str, str]:
         return dict(self.data.get("metadata") or {})
 
@@ -682,6 +712,40 @@ class Sandbox:
             body["rows"] = int(rows)
         r = _read_json(self._api._call("POST", f"/sandboxes/{_q(self.id)}/terminals", body=body, retry="always"))
         return SandboxTerminal(url=str(r.get("url", "")), expires_at=str(r.get("expires_at", "")))
+
+    def preview(self, port: int, *, dev: bool = False, allow: Optional[Iterable[str]] = None) -> Preview:
+        """Shares a port: a link that opens the website or API listening on it
+        inside the sandbox, from any browser (decision 0062). Start the
+        program first, listening on 0.0.0.0 or localhost. The link works while
+        the sandbox runs (paused, its visitors see a page that says so), and
+        goes when the sandbox ends or close_preview() is called. Sharing a
+        shared port again keeps its link and changes its options. At most 10
+        per sandbox.
+
+        dev: a dev server (Vite, webpack) that answers only localhost sees
+        localhost:PORT as the host it was asked for. allow: only these
+        addresses or ranges may open it; [] for anyone; None leaves it as it
+        was. Raises SandboxError with not_supported where the platform or the
+        sandbox's machine can't carry previews."""
+        body: Dict[str, Any] = {"port": int(port), "dev": bool(dev)}
+        if allow is not None:
+            body["allow"] = [str(a) for a in allow]
+        r = _read_json(self._api._call("POST", f"/sandboxes/{_q(self.id)}/previews", body=body, retry="always"))
+        return Preview._of(r)
+
+    def list_previews(self) -> List[Preview]:
+        """Its shared ports and their links."""
+        r = _read_json(self._api._call("GET", f"/sandboxes/{_q(self.id)}/previews", retry="always"))
+        return [Preview._of(p) for p in r.get("previews") or ()]
+
+    def close_preview(self, port: int) -> None:
+        """Stops sharing a port: its link stops working at once. Closing a port
+        that isn't shared is fine."""
+        try:
+            _read(self._api._call("DELETE", f"/sandboxes/{_q(self.id)}/previews/{int(port)}", retry="always"))
+        except SandboxError as e:
+            if e.code != "not_found":
+                raise
 
     def pause(self, *, wait: bool = True, timeout: float = 180.0) -> Dict[str, Any]:
         """Pauses it (decision 0061): its machine saves its memory and its disk

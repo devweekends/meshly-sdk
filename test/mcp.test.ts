@@ -116,7 +116,7 @@ describe("the sandbox MCP server", () => {
     assert.deepEqual(tools.map((t) => t.name), [
       "sandbox_templates", "sandbox_create", "sandbox_status", "sandbox_list", "sandbox_exec", "sandbox_run_code",
       "sandbox_screenshot", "sandbox_write_file", "sandbox_read_file", "sandbox_list_files", "sandbox_upload", "sandbox_download",
-      "sandbox_set_timeout", "sandbox_set_internet", "sandbox_pause", "sandbox_resume", "sandbox_end",
+      "sandbox_set_timeout", "sandbox_set_internet", "sandbox_preview", "sandbox_close_preview", "sandbox_pause", "sandbox_resume", "sandbox_end",
     ]);
     for (const t of tools) {
       assert.ok(t.description.length > 20, t.name);
@@ -386,6 +386,20 @@ describe("the sandbox MCP server", () => {
     assert.equal(fake.boxes.get(sid)?.data.timeout_seconds, 600);
     await again.close();
     assert.equal(fake.boxes.get(sid)?.data.state, "ended", "resumed, it ends with the server again");
+  });
+
+  it("shares a port as a link the person can open, and stops", async () => {
+    const c = connect(api);
+    const sid = sbxId((await c.tool("sandbox_create", { template: "node" })).text);
+    const shared = await c.tool("sandbox_preview", { sandbox_id: sid, port: 5173, dev: true });
+    assert.match(shared.text, /^Port 5173 of sbx_\S+ is at https:\/\/5173-sbx[a-z0-9]+\.preview\.test\/ \(as a dev server/);
+    assert.equal(fake.boxes.get(sid)?.data.previews?.[0]?.dev, true);
+    assert.match((await c.tool("sandbox_status", { sandbox_id: sid })).text, /Shared ports: 5173 at https:\/\/5173-sbx/);
+    const bad = await c.tool("sandbox_preview", { sandbox_id: sid, port: 70000 });
+    assert.equal(bad.isError, true);
+    assert.equal((await c.tool("sandbox_close_preview", { sandbox_id: sid, port: 5173 })).text, `Port 5173 of ${sid} is no longer shared.`);
+    assert.deepEqual(fake.boxes.get(sid)?.data.previews, []);
+    await c.close();
   });
 
   it("says to set the key when it has none", async () => {

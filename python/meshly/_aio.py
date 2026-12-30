@@ -24,6 +24,7 @@ from ._sandboxes import (
     DEFAULT_TIMEOUT,
     ExecResult,
     FileEntry,
+    Preview,
     Sandbox,
     SandboxError,
     Sandboxes,
@@ -249,6 +250,10 @@ class AsyncSandbox:
         return self.sync.internet
 
     @property
+    def previews(self) -> List[Preview]:
+        return self.sync.previews
+
+    @property
     def metadata(self) -> Dict[str, str]:
         return self.sync.metadata
 
@@ -335,6 +340,16 @@ class AsyncSandbox:
     async def terminal(self, *, cols: Optional[int] = None, rows: Optional[int] = None) -> SandboxTerminal:
         """A single-use address for a terminal into it, as Sandbox.terminal gives."""
         return await self._api._run(self.sync.terminal, cols=cols, rows=rows)
+
+    async def preview(self, port: int, *, dev: bool = False, allow: Optional[Iterable[str]] = None) -> Preview:
+        """Shares a port as a link, as Sandbox.preview does."""
+        return await self._api._run(self.sync.preview, port, dev=dev, allow=None if allow is None else list(allow))
+
+    async def list_previews(self) -> List[Preview]:
+        return await self._api._run(self.sync.list_previews)
+
+    async def close_preview(self, port: int) -> None:
+        await self._api._run(self.sync.close_preview, port)
 
     async def pause(self, *, wait: bool = True, timeout: float = 180.0) -> Dict[str, Any]:
         """Pauses it, as Sandbox.pause does."""

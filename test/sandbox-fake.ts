@@ -122,6 +122,31 @@ export async function startFake(): Promise<Fake> {
       }
       return json(res, 200, box.data);
     }
+    // Preview links (decision 0062): a paused sandbox keeps its links.
+    if (rest === "/previews" || rest.startsWith("/previews/")) {
+      if (box.data.state === "starting") return json(res, 409, { error: "the sandbox is still starting", code: "not_ready" });
+      const previews = (box.data.previews ??= []);
+      if (req.method === "GET") return json(res, 200, { previews });
+      if (req.method === "DELETE") {
+        const i = previews.findIndex((x) => `/previews/${x.port}` === rest);
+        if (i < 0) return json(res, 404, { error: "this sandbox shares no such port", code: "not_found" });
+        previews.splice(i, 1);
+        res.writeHead(204);
+        return res.end();
+      }
+      const b = JSON.parse((await body(req)).toString()) as { port?: number; dev?: boolean };
+      const port = Number(b.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return json(res, 400, { error: "a port is a number from 1 to 65535", code: "invalid_request" });
+      let x = previews.find((y) => y.port === port);
+      if (!x) {
+        if (previews.length >= 10) return json(res, 409, { error: "a sandbox shares at most 10 ports", code: "conflict" });
+        x = { port, url: `https://${port}-sbx${Math.random().toString(36).slice(2, 12)}.preview.test/` };
+        previews.push(x);
+      }
+      if (b.dev) x.dev = true;
+      else delete x.dev;
+      return json(res, 200, x);
+    }
     if (box.data.state === "pausing" || box.data.state === "paused")
       return json(res, 409, { error: "the sandbox is paused: resume it first", code: "paused" });
     if (req.method === "POST" && rest === "/timeout") {
