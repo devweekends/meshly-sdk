@@ -157,6 +157,13 @@ try {
   });
   const sb = await sandboxes.create({ template: "api-server" }); // the server already runs
   ```
+- `sandboxes.volumes.create(name, { sizeGb })` makes a volume, an empty disk of 1 to 20 GB (5 by default) that outlives sandboxes ([decision 0066](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0066-sandbox-volumes.md)); `create({ volumes: { "/data": name } })` gives a sandbox it at `/data` (at most 2), and what it writes there is there for the next sandbox made with it. A volume is in one sandbox at a time (409 `conflict` while one that starts, runs or is paused has it), and stays on the machine of its first sandbox, so its sandboxes run there (503 `no_capacity` while it is offline or full). `volumes.list()` and `volumes.get(name)` answer its `state` (`new`, `ready` or `in_use` with its `sandbox`); `volumes.delete(name)` deletes it and what it holds, once no sandbox has it. On a community machine it is billed as storage for its size. It isn't copied off its machine yet.
+
+  ```ts
+  await sandboxes.volumes.create("my-project", { sizeGb: 5 }); // once
+  const sb = await sandboxes.create({ template: "node", volumes: { "/work/app": "my-project" }, internet: { allow: ["github.com"] } });
+  await sb.exec("test -d .git || git clone https://github.com/me/app .", { cwd: "/work/app" }); // the next sandbox finds it there
+  ```
 - `terminal({ cols, rows })` answers `{ url, expiresAt }`: a `wss://` address of a root shell in the sandbox, which works once, within a minute ([decision 0053](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0053-sandbox-terminal.md)). Its messages are [the terminal's](#the-terminal). It needs no key, so a browser can open it (xterm.js, as the dashboard does): hand it only to someone who may use the sandbox. Closing it ends the shell, not the sandbox.
 - Every failure is a `SandboxError` with the HTTP `status` (0 when there was no answer), a `code` such as `no_capacity`, `no_credits` or `gone`, and the `field` at fault.
 - On a community machine a sandbox holds credits for its whole `timeoutSeconds` when it starts, on top of the time left on the account's other sandboxes ([decision 0052](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0052-real-billing.md)). When they aren't there, `create` (and `setTimeout`) fails with 402 `no_credits`, and the error carries the account's `balance`, the credits it `needed` and `addCreditsUrl`, the dashboard page that adds them. A shorter time limit may start where a long one can't.
@@ -201,6 +208,7 @@ Then ask the agent for work that needs a computer, for example "In a Meshly sand
 - `sandbox_create`'s `internet` and `sandbox_set_internet` name the websites a sandbox may reach; without them it has none.
 - `sandbox_secrets` lists the API keys the person keeps (names and websites), and `sandbox_create`'s `secrets` gives a sandbox some: its code calls the API with the variable as it is, and the key is added on the way out. There is no tool to add a key, so keys never pass through the agent: the person adds them on the dashboard's Sandboxes page (**Secrets**).
 - `sandbox_create`'s `fixed_address` sends the sandbox's internet out from the person's gateway, and its answer says the address websites see: ask for it when an API lets in only addresses it knows.
+- `sandbox_create_volume` makes a volume of the person's, and `sandbox_create`'s `volumes` (`{"/data": "my-project"}`) gives a sandbox it: what the agent keeps there is there for its next sandbox. `sandbox_volumes` lists them. There is no tool to delete one: the person does that on the dashboard (**Volumes**).
 - `sandbox_build_template` makes a template of the person's from a Dockerfile and waits for its build (up to 10 minutes; `sandbox_templates` with its name waits longer). A failed build's answer has its error and the end of its output, so the agent can fix the Dockerfile and try again. `sandbox_create` then takes the template's name.
 - A sandbox it starts lives 10 minutes unless it asks for longer, and ends when the agent goes away (the server's input closes), unless the agent paused it with `sandbox_pause`: that one is kept for `sandbox_resume` later, up to 7 days.
 - Long output is cut to its start and end; `sandbox_read_file` says when a file is binary, for `sandbox_download`.

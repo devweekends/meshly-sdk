@@ -326,6 +326,37 @@ class SandboxesTest(unittest.TestCase):
         self.assertIs(self.fake.creates[-1]["body"]["fixed_address"], True)
         self.assertEqual(sb.outgoing_address, "203.0.113.7")
 
+    def test_keeps_a_volumes_files_for_the_next_sandbox_made_with_it(self) -> None:
+        v = self.api.create_volume("data", size_gb=2)
+        self.assertEqual((v.name, v.size_gb, v.state), ("data", 2, "new"))
+        with self.assertRaises(SandboxError) as cm:
+            self.api.create_volume("data")  # A second volume by one name.
+        self.assertEqual(cm.exception.code, "conflict")
+        with self.assertRaises(SandboxError) as cm:
+            self.api.create("python", volumes={"/data": "nope"})
+        self.assertEqual((cm.exception.code, cm.exception.field), ("invalid_request", "volumes"))
+
+        first = self.api.create("python", volumes={"/data": "data"})
+        self.assertEqual(self.fake.creates[-1]["body"]["volumes"], [{"name": "data", "path": "/data"}])
+        self.assertEqual(first.volumes, {"/data": "data"})
+        self.assertEqual((self.api.volume("data").state, self.api.volume("data").sandbox), ("in_use", first.id))
+        with self.assertRaises(SandboxError) as cm:
+            self.api.create("python", volumes={"/data": "data"})  # One sandbox at a time.
+        self.assertEqual(cm.exception.code, "conflict")
+        with self.assertRaises(SandboxError) as cm:
+            self.api.delete_volume("data")  # Not while a sandbox has it.
+        self.assertEqual(cm.exception.code, "conflict")
+        first.files.write("/data/notes.txt", "kept\n")
+        first.kill()
+
+        nxt = self.api.create("python", volumes={"/srv/data": "data"})
+        self.assertEqual(nxt.files.read_text("/srv/data/notes.txt"), "kept\n")
+        nxt.kill()
+        self.assertEqual([(x.name, x.state) for x in self.api.volumes()], [("data", "ready")])
+        self.api.delete_volume("data")
+        self.api.delete_volume("data")  # Deleting a deleted one is fine.
+        self.assertEqual(self.api.volumes(), [])
+
     def test_builds_a_template_from_a_dockerfile_and_starts_sandboxes_from_it(self) -> None:
         dockerfile = "FROM docker.io/library/python:3.12-slim\nCOPY app.py /srv/app.py\n"
         seen = []

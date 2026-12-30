@@ -114,7 +114,7 @@ describe("the sandbox MCP server", () => {
     const c = connect(api);
     const tools = (await c.call("tools/list")).result.tools as { name: string; description: string; inputSchema: any; annotations: any }[];
     assert.deepEqual(tools.map((t) => t.name), [
-      "sandbox_templates", "sandbox_build_template", "sandbox_secrets", "sandbox_create", "sandbox_status", "sandbox_list", "sandbox_exec", "sandbox_run_code",
+      "sandbox_templates", "sandbox_build_template", "sandbox_secrets", "sandbox_volumes", "sandbox_create_volume", "sandbox_create", "sandbox_status", "sandbox_list", "sandbox_exec", "sandbox_run_code",
       "sandbox_screenshot", "sandbox_write_file", "sandbox_read_file", "sandbox_list_files", "sandbox_upload", "sandbox_download",
       "sandbox_set_timeout", "sandbox_set_internet", "sandbox_preview", "sandbox_close_preview", "sandbox_pause", "sandbox_resume", "sandbox_end",
     ]);
@@ -416,6 +416,36 @@ describe("the sandbox MCP server", () => {
     assert.deepEqual(fake.creates.at(-1)?.body.secrets, ["OPENAI_API_KEY"]);
     await c.close();
     await api.secrets.delete("OPENAI_API_KEY");
+  });
+
+  it("makes a volume, and keeps its files from one sandbox to the next", async () => {
+    const c = connect(api);
+    assert.match((await c.tool("sandbox_volumes", {})).text, /keeps no volumes/);
+    const made = await c.tool("sandbox_create_volume", { name: "work", size_gb: 3 });
+    assert.equal(made.isError, false, made.text);
+    assert.match(made.text, /- work \(3 GB\): new/);
+    assert.match(made.text, /\{"\/data": "work"\}/);
+
+    const first = await c.tool("sandbox_create", { template: "python", volumes: { "/data": "work" } });
+    assert.match(first.text, /Volumes: work at \/data/);
+    assert.deepEqual(fake.creates.at(-1)?.body.volumes, [{ name: "work", path: "/data" }]);
+    const sid = sbxId(first.text);
+    assert.match((await c.tool("sandbox_volumes", {})).text, new RegExp(`- work \\(3 GB\\): in the sandbox ${sid}`));
+    const busy = await c.tool("sandbox_create", { template: "python", volumes: { "/data": "work" } });
+    assert.equal(busy.isError, true);
+    assert.match(busy.text, /in use by the sandbox .*End the sandbox that has it/);
+    assert.equal((await c.tool("sandbox_write_file", { sandbox_id: sid, path: "/data/a.txt", content: "kept" })).isError, false);
+    await c.tool("sandbox_end", { sandbox_id: sid });
+
+    const next = await c.tool("sandbox_create", { template: "python", volumes: { "/data": "work" } });
+    const nid = sbxId(next.text);
+    assert.equal((await c.tool("sandbox_read_file", { sandbox_id: nid, path: "/data/a.txt" })).text, "kept");
+    await c.tool("sandbox_end", { sandbox_id: nid });
+    const unknown = await c.tool("sandbox_create", { template: "python", volumes: { "/data": "nope" } });
+    assert.match(unknown.text, /Make it with sandbox_create_volume/);
+    assert.match((await c.tool("sandbox_create", { volumes: ["/data"] })).text, /volumes must be an object of strings/);
+    await c.close();
+    await api.volumes.delete("work");
   });
 
   it("starts a sandbox with a fixed outgoing address, and says it", async () => {

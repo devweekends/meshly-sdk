@@ -15,7 +15,7 @@ import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { SandboxError } from "../src/index.ts";
-import type { Sandbox, SandboxData, Sandboxes, SandboxTemplateName, YourTemplate } from "../src/index.ts";
+import type { Sandbox, SandboxData, Sandboxes, SandboxTemplateName, SandboxVolume, YourTemplate } from "../src/index.ts";
 
 export const SERVER_NAME = "meshly-sandboxes";
 const VERSION = "0.1.0";
@@ -34,7 +34,8 @@ To see a web page, start a browser sandbox and call sandbox_screenshot with its 
 To show the person a website or app that runs in a sandbox, start its server in the background with its output going to a file (for example: nohup python3 -m http.server 8000 > /tmp/web.log 2>&1 &), then call sandbox_preview with its port: it answers a link anyone can open in a browser while the sandbox runs.
 Move files from and to this computer with sandbox_upload and sandbox_download, or write and read text files with sandbox_write_file and sandbox_read_file.
 Every minute a sandbox runs costs credits: end it with sandbox_end when the task is done. It also ends when its time runs out (sandbox_create's timeout_seconds, changed with sandbox_set_timeout) and when this server stops.
-To keep a sandbox for later without paying for its CPUs, pause it with sandbox_pause: its machine saves it, and sandbox_resume carries on where it was, with the programs it ran, even after this server restarts. A paused sandbox is kept 7 days.`;
+To keep a sandbox for later without paying for its CPUs, pause it with sandbox_pause: its machine saves it, and sandbox_resume carries on where it was, with the programs it ran, even after this server restarts. A paused sandbox is kept 7 days.
+A sandbox's files go when it ends. To keep some for later sandboxes (a project, a database, downloaded models), put them on one of the person's volumes: sandbox_create_volume makes one (once), and sandbox_create's volumes puts it at a folder, such as /data. What sandboxes write in that folder is kept for the next sandbox made with the volume. sandbox_volumes lists the person's volumes. A volume is in one sandbox at a time.`;
 
 const DEFAULT_TIMEOUT = 600; // a sandbox's life, in seconds, unless the agent asks otherwise
 const CREATE_WAIT_MS = 120_000; // how long sandbox_create waits for it to run
@@ -233,6 +234,38 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "sandbox_volumes",
+    title: "List volumes",
+    description:
+      "Lists the person's volumes: disks that outlive sandboxes, by name, with their size and whether a sandbox has one now. Give them to sandbox_create's volumes. " +
+      "The person deletes volumes on the dashboard's Sandboxes page.",
+    properties: {},
+    required: [],
+    annotations: { readOnlyHint: true, openWorldHint: true },
+    async run(_a, s) {
+      const vols = await s.sdk().volumes.list();
+      if (!vols.length) return "The person keeps no volumes. Make one with sandbox_create_volume.";
+      return vols.map(describeVolume).join("\n");
+    },
+  },
+  {
+    name: "sandbox_create_volume",
+    title: "Make a volume",
+    description:
+      "Makes one of the person's volumes: an empty disk that outlives sandboxes. Give it to sandbox_create's volumes with a folder ({\"/data\": name}); what sandboxes write there is kept for the next one made with it. " +
+      "Make it once, then use it again: it is billed as storage while it is kept.",
+    properties: {
+      name: { type: "string", description: "Its name: lowercase letters, digits and dashes, starting with a letter, such as my-project." },
+      size_gb: { type: "integer", minimum: 1, maximum: 20, description: "Its size in GB. Default 5." },
+    },
+    required: ["name"],
+    annotations: { openWorldHint: true },
+    async run(a, s) {
+      const v = await s.sdk().volumes.create(str(a, "name") ?? "", num(a, "size_gb") !== undefined ? { sizeGb: num(a, "size_gb") } : {});
+      return `${describeVolume(v)}\nGive it to sandbox_create's volumes, with the folder it goes at: {"/data": "${v.name}"}.`;
+    },
+  },
+  {
     name: "sandbox_create",
     title: "Start a sandbox",
     description:
@@ -274,6 +307,13 @@ const TOOLS: Tool[] = [
         description:
           "Its internet leaves from one fixed address (its gateway's), wherever it runs: for an API or database that lets in only addresses it knows. The answer says the address. Default false.",
       },
+      volumes: {
+        type: "object",
+        additionalProperties: { type: "string" },
+        description:
+          "The person's volumes it has, by folder: {\"/data\": \"my-project\"} (at most 2; sandbox_volumes lists them, sandbox_create_volume makes one). " +
+          "What it writes in that folder is kept for the next sandbox made with the volume. A volume is in one sandbox at a time.",
+      },
     },
     required: [],
     annotations: { openWorldHint: true },
@@ -294,6 +334,7 @@ const TOOLS: Tool[] = [
           ...(Array.isArray(a.internet) && a.internet.length ? { internet: { allow: a.internet as string[] } } : {}),
           ...(Array.isArray(a.secrets) && a.secrets.length ? { secrets: a.secrets as string[] } : {}),
           ...(a.fixed_address === true ? { fixedAddress: true } : {}),
+          ...(a.volumes && typeof a.volumes === "object" && Object.keys(a.volumes).length ? { volumes: a.volumes as Record<string, string> } : {}),
         },
         { wait: false, signal },
       );
@@ -740,6 +781,13 @@ async function waitFor(sb: Sandbox, ms: number, signal: AbortSignal): Promise<bo
   }
 }
 
+function describeVolume(v: SandboxVolume): string {
+  const used = v.last_used_at ? `, last used ${v.last_used_at}` : "";
+  const state =
+    v.state === "in_use" ? `in the sandbox ${v.sandbox}` : v.state === "new" ? "new: empty, no sandbox has had it yet" : `ready, with what sandboxes wrote to it${used}`;
+  return `- ${v.name} (${v.size_gb} GB): ${state}${v.unavailable ? `. Not usable now: ${v.unavailable}` : ""}`;
+}
+
 function describe(d: SandboxData): string {
   const what = `${d.template === "custom" ? d.image : d.template}, ${d.memory_mb} MB, ${d.cpus} CPU${d.cpus === 1 ? "" : "s"}`;
   const lines = [`Sandbox ${d.id} (${what}) is ${d.state}.`];
@@ -762,6 +810,8 @@ function describe(d: SandboxData): string {
     lines.push(`Shared ports: ${d.previews.map((p) => `${p.port} at ${p.url}`).join(", ")}.`);
   if (d.secrets?.length && d.state !== "ended" && d.state !== "failed")
     lines.push(`API keys: ${d.secrets.join(", ")} (each variable holds a placeholder; calls to the key's websites carry the key).`);
+  if (d.volumes?.length && d.state !== "ended" && d.state !== "failed")
+    lines.push(`Volumes: ${d.volumes.map((v) => `${v.name} at ${v.path}`).join(", ")} (what it writes there is kept for later sandboxes).`);
   if (d.outgoing_address && d.state !== "ended" && d.state !== "failed")
     lines.push(`Outgoing address: ${d.outgoing_address} (websites see its connections come from there).`);
   if (d.internet && (d.state === "running" || d.state === "starting")) {
@@ -841,6 +891,14 @@ function problem(e: unknown): string {
         ? undefined
         : e.code === "conflict" && /building/.test(e.message)
           ? "Wait for that build with sandbox_templates's name and wait_seconds"
+          : e.code === "conflict" && /in use by the sandbox/.test(e.message)
+            ? "End the sandbox that has it with sandbox_end (or wait for it), or use another volume"
+            : e.code === "invalid_request" && /no volume named/.test(e.message)
+              ? "Make it with sandbox_create_volume, or see the person's with sandbox_volumes"
+              : e.code === "gone" && /volume/.test(e.message)
+                ? "What it held is lost: make another with sandbox_create_volume"
+                : e.code === "no_capacity" && /volume/.test(e.message)
+                  ? undefined
           : e.code === "no_credits" && e.addCreditsUrl
             ? `Credits are added at ${e.addCreditsUrl}`
             : HINTS[e.code];

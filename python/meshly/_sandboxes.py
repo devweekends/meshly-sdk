@@ -180,6 +180,37 @@ class Secret:
 
 
 @dataclass(frozen=True)
+class Volume:
+    """One of your volumes (decision 0066): a disk that outlives sandboxes.
+    A sandbox made with volumes={"/data": name} has it at /data, and what it
+    writes there is kept for the next sandbox made with it."""
+
+    name: str
+    size_gb: int = 0
+    #: "new": no sandbox has had it yet, so it holds nothing; "ready": it
+    #: holds what sandboxes wrote to it; "in_use": the sandbox in sandbox has
+    #: it now (a volume is in one sandbox at a time).
+    state: str = ""
+    sandbox: Optional[str] = None
+    #: Why no sandbox can have it now (its machine is offline, say).
+    unavailable: Optional[str] = None
+    created_at: str = ""
+    last_used_at: Optional[str] = None
+
+    @staticmethod
+    def _of(d: Mapping[str, Any]) -> "Volume":
+        return Volume(
+            name=str(d.get("name", "")),
+            size_gb=int(d.get("size_gb") or 0),
+            state=str(d.get("state", "")),
+            sandbox=d.get("sandbox") or None,
+            unavailable=d.get("unavailable") or None,
+            created_at=str(d.get("created_at", "")),
+            last_used_at=d.get("last_used_at") or None,
+        )
+
+
+@dataclass(frozen=True)
 class TemplateVersion:
     """One build of one of your templates (decision 0065)."""
 
@@ -401,6 +432,7 @@ class Sandboxes:
         internet: Union[Iterable[str], Mapping[str, Iterable[str]], None] = None,
         secrets: Optional[Iterable[str]] = None,
         fixed_address: bool = False,
+        volumes: Optional[Mapping[str, str]] = None,
         wait: bool = True,
         wait_timeout: float = 1200.0,
         on_progress: Optional[Progress] = None,
@@ -424,6 +456,10 @@ class Sandboxes:
         internet out from its gateway's fixed address (outgoing_address),
         wherever it runs, for an API that lets in only addresses it knows
         (decision 0064); with the gateway out of reach it has no internet.
+        volumes gives it your volumes (create_volume) by where it has them,
+        {"/data": "my-project"}, at most 2: what it writes there is kept for
+        the next sandbox made with them (decision 0066). A volume is in one
+        sandbox at a time.
 
         It raises SandboxError when it fails to start. When waiting stops
         early (it doesn't start within wait_timeout seconds, or the wait is
@@ -456,6 +492,8 @@ class Sandboxes:
             body["secrets"] = [str(s) for s in secrets]
         if fixed_address:
             body["fixed_address"] = True
+        if volumes is not None:
+            body["volumes"] = [{"name": str(name), "path": str(path)} for path, name in volumes.items()]
         res = self._call(
             "POST",
             "/sandboxes",
@@ -580,6 +618,33 @@ class Sandboxes:
         Deleting one you don't keep is fine."""
         try:
             _read(self._call("DELETE", f"/secrets/{_q(name)}", retry="always"))
+        except SandboxError as e:
+            if e.code != "not_found":
+                raise
+
+    def create_volume(self, name: str, *, size_gb: Optional[int] = None) -> Volume:
+        """Makes a volume (decision 0066): an empty disk of size_gb (1 to 20,
+        5 by default) that outlives sandboxes. Raises SandboxError with code
+        conflict if you keep one by that name."""
+        body: Dict[str, Any] = {"name": name}
+        if size_gb is not None:
+            body["size_gb"] = size_gb
+        return Volume._of(_read_json(self._call("POST", "/volumes", body=body, retry="never")))
+
+    def volumes(self) -> List[Volume]:
+        """Your volumes, by name."""
+        return [Volume._of(v) for v in _read_json(self._call("GET", "/volumes", retry="always")).get("volumes") or ()]
+
+    def volume(self, name: str) -> Volume:
+        """One of your volumes."""
+        return Volume._of(_read_json(self._call("GET", f"/volumes/{_q(name)}", retry="always")))
+
+    def delete_volume(self, name: str) -> None:
+        """Deletes a volume and what it holds, for good. Raises SandboxError
+        with code conflict while a sandbox has it. Deleting one you don't keep
+        is fine."""
+        try:
+            _read(self._call("DELETE", f"/volumes/{_q(name)}", retry="always"))
         except SandboxError as e:
             if e.code != "not_found":
                 raise
@@ -723,6 +788,12 @@ class Sandbox:
     def secrets(self) -> List[str]:
         """The names of the API keys it was made with (decision 0063)."""
         return [str(s) for s in self.data.get("secrets") or ()]
+
+    @property
+    def volumes(self) -> Dict[str, str]:
+        """Your volumes it has, by where it has them: {"/data": "my-project"}
+        (decision 0066)."""
+        return {str(v.get("path", "")): str(v.get("name", "")) for v in self.data.get("volumes") or ()}
 
     @property
     def outgoing_address(self) -> Optional[str]:

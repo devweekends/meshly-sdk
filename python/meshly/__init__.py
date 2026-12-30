@@ -25,6 +25,7 @@ from ._sandboxes import (
     Template,
     TemplateBuildError,
     TemplateVersion,
+    Volume,
 )
 
 __version__ = VERSION
@@ -46,5 +47,6 @@ __all__ = [
     "Template",
     "TemplateBuildError",
     "TemplateVersion",
+    "Volume",
     "__version__",
 ]

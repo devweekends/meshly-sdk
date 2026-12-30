@@ -32,6 +32,7 @@ from ._sandboxes import (
     SandboxTerminal,
     Secret,
     Template,
+    Volume,
 )
 
 
@@ -189,6 +190,22 @@ class AsyncSandboxes:
         """Your API keys' names and websites, by name."""
         return await self._run(self.sync.secrets)
 
+    async def create_volume(self, name: str, *, size_gb: Optional[int] = None) -> Volume:
+        """Makes a volume, as Sandboxes.create_volume does."""
+        return await self._run(self.sync.create_volume, name, size_gb=size_gb)
+
+    async def volumes(self) -> List[Volume]:
+        """Your volumes, by name."""
+        return await self._run(self.sync.volumes)
+
+    async def volume(self, name: str) -> Volume:
+        """One of your volumes."""
+        return await self._run(self.sync.volume, name)
+
+    async def delete_volume(self, name: str) -> None:
+        """Deletes a volume and what it holds, as Sandboxes.delete_volume does."""
+        await self._run(self.sync.delete_volume, name)
+
     async def delete_secret(self, name: str) -> None:
         """Deletes an API key; deleting one you don't keep is fine."""
         await self._run(self.sync.delete_secret, name)
@@ -312,6 +329,10 @@ class AsyncSandbox:
     @property
     def secrets(self) -> List[str]:
         return self.sync.secrets
+
+    @property
+    def volumes(self) -> Dict[str, str]:
+        return self.sync.volumes
 
     @property
     def outgoing_address(self) -> Optional[str]:

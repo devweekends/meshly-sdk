@@ -167,6 +167,19 @@ class AsyncSandboxesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sb.outgoing_address, "203.0.113.7")
         self.assertIsNone((await self.api.create("base")).outgoing_address)
 
+    async def test_keeps_files_on_a_volume(self) -> None:
+        v = await self.api.create_volume("cache", size_gb=1)
+        self.assertEqual(v.state, "new")
+        async with self.api.create("base", volumes={"/cache": "cache"}) as sb:
+            self.assertEqual(sb.volumes, {"/cache": "cache"})
+            self.assertEqual((await self.api.volume("cache")).state, "in_use")
+            await sb.files.write("/cache/a.txt", "x")
+        async with self.api.create("base", volumes={"/cache": "cache"}) as sb:
+            self.assertEqual(await sb.files.read_text("/cache/a.txt"), "x")
+        self.assertEqual([x.name for x in await self.api.volumes()], ["cache"])
+        await self.api.delete_volume("cache")
+        self.assertEqual(await self.api.volumes(), [])
+
     async def test_builds_a_template_and_starts_one_from_it(self) -> None:
         t = await self.api.build_template("web", "FROM docker.io/library/node:22-slim\n", interval=0.05)
         self.assertEqual((t.state, t.version), ("ready", 1))

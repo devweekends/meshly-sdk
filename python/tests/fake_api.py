@@ -68,6 +68,9 @@ class Fake:
         # Your templates (decision 0065), by name: {"view", "polls"}. Each
         # version builds after two looks; a Dockerfile with "fail" in it fails.
         self.templates: Dict[str, Dict[str, Any]] = {}
+        # Your volumes (decision 0066), by name: {"view", "files"}, files by
+        # their path in the volume. In use while a live sandbox has one.
+        self.volumes: Dict[str, Dict[str, Any]] = {}
         self.creates: List[Dict[str, Any]] = []
         self.execs: List[Dict[str, Any]] = []
         # The bodies terminal addresses were asked for with.
@@ -125,6 +128,9 @@ class Fake:
         sm = re.match(r"^/secrets(?:/([^/]+))?$", p)
         if sm:
             return self._secret(h, sm.group(1) or "", json.loads(raw) if raw else {})
+        vm = re.match(r"^/volumes(?:/([^/]+))?$", p)
+        if vm:
+            return self._volume(h, unquote(vm.group(1) or ""), json.loads(raw) if raw else {})
         tm = re.match(r"^/templates/([^/]+)$", p)
         if tm:
             return self._template(h, unquote(tm.group(1)), json.loads(raw) if raw else {})
@@ -181,7 +187,12 @@ class Fake:
         if h.command == "POST" and rest == "/exec":
             return self._exec(h, box, body, q.get("stream") == "1")
         if rest == "/files" and h.command == "PUT":
-            box["files"][_abs(q["path"])] = (raw, q.get("mode", "644"))
+            path = _abs(q["path"])
+            box["files"][path] = (raw, q.get("mode", "644"))
+            # On a volume, it is kept there too.
+            for vol in data.get("volumes") or ():
+                if path.startswith(vol["path"] + "/") and vol["name"] in self.volumes:
+                    self.volumes[vol["name"]]["files"][path[len(vol["path"]) :]] = (raw, q.get("mode", "644"))
             return _empty(h, 204)
         if rest == "/files" and h.command == "GET":
             f = box["files"].get(_abs(q["path"]))
@@ -215,6 +226,15 @@ class Fake:
         missing = next((s for s in secrets if s not in self.secrets), None)
         if missing:
             return _json(h, 400, {"error": f"you keep no key named {missing}", "code": "invalid_request", "field": "secrets"})
+        volumes = b.get("volumes") or []
+        for vol in volumes:
+            v = self._volume_view(vol["name"])
+            if v is None:
+                return _json(h, 400, {"error": f"you keep no volume named {vol['name']}", "code": "invalid_request", "field": "volumes"})
+            if v["state"] == "in_use":
+                return _json(h, 409, {"error": f"the volume {vol['name']} is in use by the sandbox {v['sandbox']}", "code": "conflict", "field": "volumes"})
+            if vol["path"].startswith("/etc"):
+                return _json(h, 400, {"error": f"{vol['path']} is the sandbox's own", "code": "invalid_request", "field": "volumes"})
         allow = (b.get("internet") or {}).get("allow") or []
         if any(" " in a for a in allow):
             return _json(h, 400, {"error": "internet.allow: not a website's name", "code": "invalid_request", "field": "internet"})
@@ -241,8 +261,17 @@ class Fake:
             data["secrets"] = list(dict.fromkeys(secrets))
         if b.get("fixed_address") is True:
             data["outgoing_address"] = "203.0.113.7"
+        files: Dict[str, Any] = {}
+        if volumes:
+            data["volumes"] = [{"name": v["name"], "path": v["path"]} for v in volumes]
+            # A volume's files show at its path.
+            for vol in volumes:
+                kept = self.volumes[vol["name"]]
+                kept["used"] = True
+                for rel, f in kept["files"].items():
+                    files[vol["path"] + rel] = f
         polls = {"broken": -1, "slow": -2}.get(b.get("template", ""), 0)
-        self.boxes[sid] = {"data": data, "polls": polls, "files": {}}
+        self.boxes[sid] = {"data": data, "polls": polls, "files": files}
         if idem:
             self._by_idem[idem] = sid
         return _json(h, 201, data)
@@ -287,6 +316,43 @@ class Fake:
                     v["log"] = "STEP 1/1: FROM " + v["image"] + "\n"
                     v.update(version=v["latest"]["version"], state="ready")
         return _json(h, 200, v)
+
+    def _volume_view(self, name: str) -> Optional[Dict[str, Any]]:
+        v = self.volumes.get(name)
+        if v is None:
+            return None
+        live = ("starting", "running", "pausing", "paused")
+        holder = next(
+            (sid for sid, box in self.boxes.items() if box["data"]["state"] in live and any(x["name"] == name for x in box["data"].get("volumes") or ())),
+            None,
+        )
+        view = dict(v["view"], state="in_use" if holder else "ready" if v.get("used") else "new")
+        if holder:
+            view["sandbox"] = holder
+        return view
+
+    def _volume(self, h: BaseHTTPRequestHandler, name: str, b: Dict[str, Any]) -> None:
+        if h.command == "GET" and not name:
+            return _json(h, 200, {"volumes": [self._volume_view(n) for n in sorted(self.volumes)]})
+        if h.command == "POST" and not name:
+            n = str(b.get("name", ""))
+            if not re.match(r"^[a-z][a-z0-9-]{0,39}$", n):
+                return _json(h, 400, {"error": "a volume's name is 1 to 40 small letters, digits and -", "code": "invalid_request", "field": "name"})
+            if n in self.volumes:
+                return _json(h, 409, {"error": f"you keep a volume named {n} already", "code": "conflict"})
+            self.volumes[n] = {"view": {"name": n, "size_gb": b.get("size_gb", 5), "created_at": _now()}, "files": {}}
+            return _json(h, 201, self._volume_view(n))
+        v = self._volume_view(name)
+        if v is None:
+            return _json(h, 404, {"error": f"you keep no volume named {name}", "code": "not_found"})
+        if h.command == "GET":
+            return _json(h, 200, v)
+        if h.command == "DELETE":
+            if v["state"] == "in_use":
+                return _json(h, 409, {"error": f"the volume {name} is in use by the sandbox {v['sandbox']}: end it first", "code": "conflict"})
+            del self.volumes[name]
+            return _empty(h, 204)
+        return _json(h, 404, {"error": "no such path", "code": "not_found"})
 
     def _secret(self, h: BaseHTTPRequestHandler, name: str, b: Dict[str, Any]) -> None:
         def view(n: str) -> Dict[str, Any]:

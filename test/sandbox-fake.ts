@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { SandboxData, TemplateVersion, YourTemplate } from "../src/index.ts";
+import type { SandboxData, SandboxVolume, TemplateVersion, YourTemplate } from "../src/index.ts";
 
 // A fake of the sandbox API (contracts/sandbox-api.yaml): sandboxes in memory
 // that run after a few polls, commands answered by a table, files in a map.
@@ -15,6 +15,8 @@ export interface Fake {
   secrets: Map<string, { value: string; hosts: string[] }>;
   /** Your templates (decision 0065): each version builds after two polls; a Dockerfile with "fail" in it fails. */
   templates: Map<string, { view: YourTemplate; polls: number }>;
+  /** Your volumes (decision 0066): in use while a live sandbox has one; what a sandbox wrote at a volume's path is in files. */
+  volumes: Map<string, { view: SandboxVolume; files: Files }>;
   creates: { body: Record<string, unknown>; idem: string | undefined }[];
   execs: Record<string, unknown>[];
   /** The bodies terminal addresses were asked for with. */
@@ -40,8 +42,21 @@ function json(res: ServerResponse, status: number, v: unknown) {
 }
 
 export async function startFake(): Promise<Fake> {
-  const fake: Fake = { url: "", boxes: new Map(), secrets: new Map(), templates: new Map(), creates: [], execs: [], terminals: [], failNext: [], close: async () => {} };
+  const fake: Fake = {
+    url: "", boxes: new Map(), secrets: new Map(), templates: new Map(), volumes: new Map(), creates: [], execs: [], terminals: [], failNext: [], close: async () => {},
+  };
+  // A volume's view now: in use while a live sandbox has it.
+  const volumeView = (name: string): SandboxVolume | undefined => {
+    const v = fake.volumes.get(name);
+    if (!v) return undefined;
+    const holder = [...fake.boxes.values()].find((b) => ["starting", "running", "pausing", "paused"].includes(b.data.state) && b.data.volumes?.some((x) => x.name === name));
+    const view = { ...v.view };
+    if (holder) Object.assign(view, { state: "in_use", sandbox: holder.data.id });
+    return view;
+  };
   const byIdem = new Map<string, string>();
+  // Each sandbox's volumes: where it has them, and what they keep.
+  const boxVolumes = new Map<string, { path: string; kept: Files }[]>();
   let n = 0;
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://x");
@@ -74,6 +89,29 @@ export async function startFake(): Promise<Fake> {
         if (b.hosts?.includes("*")) return json(res, 400, { error: "a key is for named websites, not *", code: "invalid_request" });
         fake.secrets.set(name, { value: b.value ?? had?.value ?? "", hosts: b.hosts ?? had?.hosts ?? [] });
         return json(res, had ? 200 : 201, view(name));
+      }
+    }
+    const vm = p.match(/^\/volumes(?:\/([^/]+))?$/);
+    if (vm) {
+      const name = decodeURIComponent(vm[1] ?? "");
+      if (req.method === "GET" && !name) return json(res, 200, { volumes: [...fake.volumes.keys()].sort().map(volumeView) });
+      if (req.method === "POST" && !name) {
+        const b = JSON.parse((await body(req)).toString()) as { name?: string; size_gb?: number };
+        const n = String(b.name ?? "");
+        if (!/^[a-z][a-z0-9-]{0,39}$/.test(n)) return json(res, 400, { error: "a volume's name is 1 to 40 small letters, digits and -", code: "invalid_request" });
+        if (fake.volumes.has(n)) return json(res, 409, { error: "you keep a volume named " + n + " already", code: "conflict" });
+        const view: SandboxVolume = { name: n, size_gb: b.size_gb ?? 5, state: "new", created_at: new Date().toISOString() };
+        fake.volumes.set(n, { view, files: new Map() });
+        return json(res, 201, view);
+      }
+      const v = volumeView(name);
+      if (!v) return json(res, 404, { error: "you keep no volume named " + name, code: "not_found" });
+      if (req.method === "GET") return json(res, 200, v);
+      if (req.method === "DELETE") {
+        if (v.state === "in_use") return json(res, 409, { error: `the volume ${name} is in use by the sandbox ${v.sandbox}: end it first`, code: "conflict" });
+        fake.volumes.delete(name);
+        res.writeHead(204).end();
+        return;
       }
     }
     const tm = p.match(/^\/templates\/([^/]+)$/);
@@ -131,6 +169,13 @@ export async function startFake(): Promise<Fake> {
       const secrets = (b.secrets as string[] | undefined) ?? [];
       const missing = secrets.find((s) => !fake.secrets.has(s));
       if (missing) return json(res, 400, { error: "you keep no key named " + missing, code: "invalid_request", field: "secrets" });
+      const volumes = (b.volumes as { name: string; path: string }[] | undefined) ?? [];
+      for (const vol of volumes) {
+        const v = volumeView(vol.name);
+        if (!v) return json(res, 400, { error: "you keep no volume named " + vol.name, code: "invalid_request", field: "volumes" });
+        if (v.state === "in_use") return json(res, 409, { error: `the volume ${vol.name} is in use by the sandbox ${v.sandbox}`, code: "conflict", field: "volumes" });
+        if (vol.path.startsWith("/etc")) return json(res, 400, { error: vol.path + " is the sandbox's own", code: "invalid_request", field: "volumes" });
+      }
       const browser = b.template === "browser";
       const id = `sbx_${String(++n).padStart(20, "0")}`;
       const data: SandboxData = {
@@ -140,9 +185,19 @@ export async function startFake(): Promise<Fake> {
         ...(allow.length ? { internet: { allow } } : {}),
         ...(secrets.length ? { secrets: [...new Set(secrets)] } : {}),
         ...(b.fixed_address === true ? { outgoing_address: "203.0.113.7" } : {}),
+        ...(volumes.length ? { volumes } : {}),
       };
+      // A volume's files show at its path (the sandbox's own files are a map of their own).
+      const files: Files = new Map();
+      for (const vol of volumes) {
+        const kept = fake.volumes.get(vol.name);
+        if (!kept) continue;
+        Object.assign(kept.view, { state: "ready", last_used_at: new Date().toISOString() });
+        for (const [rel, f] of kept.files) files.set(vol.path + rel, f);
+        boxVolumes.set(id, [...(boxVolumes.get(id) ?? []), { path: vol.path, kept: kept.files }]);
+      }
       // broken fails to start; slow never does.
-      fake.boxes.set(id, { data, polls: b.template === "broken" ? -1 : b.template === "slow" ? -2 : 0, files: new Map() });
+      fake.boxes.set(id, { data, polls: b.template === "broken" ? -1 : b.template === "slow" ? -2 : 0, files });
       if (idem) byIdem.set(idem, id);
       return json(res, 201, data);
     }
@@ -271,7 +326,10 @@ export async function startFake(): Promise<Fake> {
       let path = url.searchParams.get("path") ?? "/work";
       if (!path.startsWith("/")) path = `/work/${path}`;
       if (req.method === "PUT") {
-        box.files.set(path, { bytes: await body(req), mode: url.searchParams.get("mode") ?? "644" });
+        const f = { bytes: await body(req), mode: url.searchParams.get("mode") ?? "644" };
+        box.files.set(path, f);
+        // On a volume, it is kept there too.
+        for (const v of boxVolumes.get(box.data.id) ?? []) if (path.startsWith(v.path + "/")) v.kept.set(path.slice(v.path.length), f);
         res.writeHead(204);
         return res.end();
       }

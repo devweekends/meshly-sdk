@@ -293,4 +293,29 @@ describe("Sandboxes", () => {
     assert.equal(plain.data.outgoing_address, undefined);
     await plain.kill();
   });
+
+  it("keeps a volume's files for the next sandbox made with it", async () => {
+    const v = await api.volumes.create("data", { sizeGb: 2 });
+    assert.deepEqual([v.name, v.size_gb, v.state], ["data", 2, "new"]);
+    await assert.rejects(api.volumes.create("data"), isError(409, "conflict"), "a second volume by one name");
+    await assert.rejects(api.create({ volumes: { "/data": "nope" } }), isError(400, "invalid_request"));
+
+    const first = await api.create({ template: "python", volumes: { "/data": "data" } });
+    assert.deepEqual(fake.creates.at(-1)?.body.volumes, [{ name: "data", path: "/data" }]);
+    assert.deepEqual(first.data.volumes, [{ name: "data", path: "/data" }]);
+    assert.equal((await api.volumes.get("data")).state, "in_use");
+    await assert.rejects(api.create({ volumes: { "/data": "data" } }), isError(409, "conflict"), "one sandbox at a time");
+    await assert.rejects(api.volumes.delete("data"), isError(409, "conflict"), "deleting it in use");
+    await first.files.write("/data/notes.txt", "kept\n");
+    await first.kill();
+
+    const next = await api.create({ template: "python", volumes: { "/srv/data": "data" } });
+    assert.equal(new TextDecoder().decode(await next.files.read("/srv/data/notes.txt")), "kept\n");
+    await next.kill();
+    const [listed] = await api.volumes.list();
+    assert.equal(listed?.state, "ready");
+    await api.volumes.delete("data");
+    await api.volumes.delete("data"); // deleting a deleted one is fine
+    assert.deepEqual(await api.volumes.list(), []);
+  });
 });

@@ -64,6 +64,28 @@ export interface SandboxData {
   secrets?: string[];
   /** With a fixed outgoing address: the address websites see its connections come from, its gateway's (decision 0064). */
   outgoing_address?: string;
+  /** Your volumes it has, and where (decision 0066). */
+  volumes?: { name: string; path: string }[];
+}
+
+/**
+ * One of your volumes (decision 0066): a disk that outlives sandboxes. What a
+ * sandbox writes to it is there for the next sandbox made with it.
+ */
+export interface SandboxVolume {
+  name: string;
+  size_gb: number;
+  /**
+   * new: no sandbox has had it yet, so it holds nothing; ready: it holds what
+   * sandboxes wrote to it; in_use: the sandbox in sandbox has it now (one at
+   * a time).
+   */
+  state: "new" | "ready" | "in_use";
+  sandbox?: string;
+  /** Why no sandbox can have it now (its machine is offline, say). */
+  unavailable?: string;
+  created_at: string;
+  last_used_at?: string;
 }
 
 /**
@@ -213,6 +235,13 @@ export interface CreateSandboxRequest {
    * internet. Fails with not_supported where the platform has no gateway.
    */
   fixedAddress?: boolean;
+  /**
+   * Your volumes it has (decision 0066), by where it has them: { "/data":
+   * "my-data" } mounts the volume my-data at /data. At most 2. A volume is
+   * in one sandbox at a time, and is kept on the machine where its first
+   * sandbox ran: later ones run there too.
+   */
+  volumes?: Record<string, string>;
 }
 
 export interface SandboxesOptions {
@@ -428,6 +457,8 @@ export class Sandboxes {
   readonly #timeout: number;
   /** Your API keys, which sandboxes use without holding them (decision 0063). */
   readonly secrets: SandboxSecrets;
+  /** Your volumes: disks that outlive sandboxes (decision 0066). */
+  readonly volumes: SandboxVolumes;
 
   constructor(options: SandboxesOptions) {
     if (!options.baseUrl) throw new Error("Sandboxes needs baseUrl");
@@ -439,6 +470,7 @@ export class Sandboxes {
     this.#maxDelay = Math.max(0, options.maxRetryDelayMs ?? 5000);
     this.#timeout = Math.max(1, options.timeoutMs ?? 30_000);
     this.secrets = new SandboxSecrets(this);
+    this.volumes = new SandboxVolumes(this);
   }
 
   /**
@@ -460,6 +492,7 @@ export class Sandboxes {
     if (request.internet !== undefined) body.internet = { allow: request.internet.allow };
     if (request.secrets !== undefined) body.secrets = request.secrets;
     if (request.fixedAddress) body.fixed_address = true;
+    if (request.volumes !== undefined) body.volumes = Object.entries(request.volumes).map(([path, name]) => ({ name, path }));
     const res = await this.call({
       method: "POST",
       path: "/sandboxes",
@@ -641,6 +674,51 @@ export class SandboxSecrets {
   async delete(name: string): Promise<void> {
     try {
       await this.#api.call({ method: "DELETE", path: `/secrets/${enc(name)}`, retry: "always" });
+    } catch (error) {
+      if (!(error instanceof SandboxError) || error.code !== "not_found") throw error;
+    }
+  }
+}
+
+/**
+ * Your volumes (decision 0066): disks that outlive sandboxes. A sandbox made
+ * with volumes: { "/data": name } has the volume at /data; what it writes
+ * there is kept for the next sandbox made with it.
+ */
+export class SandboxVolumes {
+  readonly #api: Sandboxes;
+
+  constructor(api: Sandboxes) {
+    this.#api = api;
+  }
+
+  /** Makes a volume, empty, of sizeGb (1 to 20, default 5). Fails with conflict if you keep one by that name. */
+  async create(name: string, options: { sizeGb?: number } = {}): Promise<SandboxVolume> {
+    const json: Record<string, unknown> = { name };
+    if (options.sizeGb !== undefined) json.size_gb = options.sizeGb;
+    const res = await this.#api.call({ method: "POST", path: "/volumes", json, retry: "never" });
+    return (await res.json()) as SandboxVolume;
+  }
+
+  /** Your volumes, by name. */
+  async list(): Promise<SandboxVolume[]> {
+    const res = await this.#api.call({ method: "GET", path: "/volumes", retry: "always" });
+    return ((await res.json()) as { volumes: SandboxVolume[] }).volumes;
+  }
+
+  /** One of your volumes. */
+  async get(name: string): Promise<SandboxVolume> {
+    const res = await this.#api.call({ method: "GET", path: `/volumes/${enc(name)}`, retry: "always" });
+    return (await res.json()) as SandboxVolume;
+  }
+
+  /**
+   * Deletes a volume and what it holds, for good. Fails with conflict while a
+   * sandbox has it. Deleting one you don't keep is fine.
+   */
+  async delete(name: string): Promise<void> {
+    try {
+      await this.#api.call({ method: "DELETE", path: `/volumes/${enc(name)}`, retry: "always" });
     } catch (error) {
       if (!(error instanceof SandboxError) || error.code !== "not_found") throw error;
     }
