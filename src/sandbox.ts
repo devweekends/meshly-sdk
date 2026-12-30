@@ -6,7 +6,8 @@
 /** A built-in template's name, or any image for a custom one. */
 export type SandboxTemplateName = "base" | "python" | "node" | "browser";
 
-export type SandboxState = "starting" | "running" | "ended" | "failed";
+/** pausing and paused: pause() was called (decision 0061); resume() carries on. */
+export type SandboxState = "starting" | "running" | "pausing" | "paused" | "ended" | "failed";
 
 /**
  * The websites a sandbox may reach (decision 0049). A sandbox has no internet
@@ -30,14 +31,23 @@ export interface SandboxData {
   state: SandboxState;
   /** While it starts: the step (queued, image, boot, setup), how far, and a word on it. */
   progress?: { step: string; percent: number; detail?: string };
-  /** An ended sandbox: deleted, or timeout (its time was up). */
-  end_reason?: "deleted" | "timeout";
+  /**
+   * An ended sandbox: deleted, timeout (its time was up), no_credits, or
+   * paused_too_long (it was paused for 7 days).
+   */
+  end_reason?: "deleted" | "timeout" | "no_credits" | "paused_too_long";
   memory_mb: number;
   cpus: number;
   timeout_seconds: number;
+  /** What its time running out does: end it, or pause it. */
+  on_timeout: "end" | "pause";
   created_at: string;
-  /** A running sandbox: when it ends unless its time is changed. */
+  /** A running sandbox: when its time runs out unless it is changed. A paused one: when it ends unless it is resumed. */
   expires_at?: string;
+  /** A pausing or paused sandbox: since when. */
+  paused_at?: string;
+  /** A paused sandbox: the memory it saved, in MB, billed as a snapshot while it is kept. */
+  paused_mb?: number;
   ended_at?: string;
   /** A failed sandbox: why. */
   error?: string;
@@ -71,8 +81,13 @@ export interface CreateSandboxRequest {
   memoryMb?: number;
   /** 1 or 2. Default the template's: 1, and 2 for browser. */
   cpus?: number;
-  /** How long it lives once running, 10 to 3600. Default 300. */
+  /** How long it lives once running, 10 to 86400 (a day). Default 300. */
   timeoutSeconds?: number;
+  /**
+   * What its time running out does: "end" it (the default), or "pause" it, so
+   * resume() carries on later. A paused sandbox is kept 7 days.
+   */
+  onTimeout?: "end" | "pause";
   metadata?: Record<string, string>;
   /** The websites it may reach. Default none: no internet. */
   internet?: SandboxInternet;
@@ -157,6 +172,9 @@ export type SandboxErrorCode =
   | "unauthorized"
   | "not_found"
   | "not_ready"
+  | "paused"
+  | "pausing"
+  | "not_supported"
   | "conflict"
   | "gone"
   | "too_large"
@@ -298,6 +316,7 @@ export class Sandboxes {
     if (request.memoryMb !== undefined) body.memory_mb = request.memoryMb;
     if (request.cpus !== undefined) body.cpus = request.cpus;
     if (request.timeoutSeconds !== undefined) body.timeout_seconds = request.timeoutSeconds;
+    if (request.onTimeout !== undefined) body.on_timeout = request.onTimeout;
     if (request.metadata !== undefined) body.metadata = request.metadata;
     if (request.internet !== undefined) body.internet = { allow: request.internet.allow };
     const res = await this.call({
@@ -327,7 +346,7 @@ export class Sandboxes {
     return new Sandbox(this, await this.data(id));
   }
 
-  /** Your sandboxes that run or start; with all, also those that ended in the last 24 hours. */
+  /** Your sandboxes that start, run or are paused; with all, also those that ended in the last 24 hours. */
   async list(options: { all?: boolean } = {}): Promise<SandboxData[]> {
     const res = await this.call({ method: "GET", path: "/sandboxes" + (options.all ? "?all=1" : ""), retry: "always" });
     return ((await res.json()) as { sandboxes: SandboxData[] }).sandboxes;
@@ -422,6 +441,9 @@ export class Sandbox {
     let interval = 200;
     for (;;) {
       if (this.data.state === "running") return this.data;
+      if (this.data.state === "pausing" || this.data.state === "paused") {
+        throw new SandboxError(`The sandbox ${this.id} is paused: resume() it first`, 0, "paused");
+      }
       if (this.data.state !== "starting") {
         const why = this.data.error ? `: ${this.data.error}` : "";
         throw new SandboxError(`The sandbox ${this.id} ${this.data.state === "failed" ? "failed" : "ended"}${why}`, 0, "gone");
@@ -496,7 +518,7 @@ export class Sandbox {
     return result;
   }
 
-  /** Changes how long it lives: timeoutSeconds from now (10 to 3600). */
+  /** Changes how long it lives: timeoutSeconds from now (10 to 86400). */
   async setTimeout(timeoutSeconds: number): Promise<SandboxData> {
     const res = await this.#api.call({
       method: "POST",
@@ -543,6 +565,57 @@ export class Sandbox {
     });
     const r = (await res.json()) as { url: string; expires_at: string };
     return { url: r.url, expiresAt: r.expires_at };
+  }
+
+  /**
+   * Pauses it (decision 0061): its machine saves its memory and its disk and
+   * switches it off, and resume() carries on where it was, with the programs
+   * it ran. Its CPUs and memory cost nothing while it is paused; the memory
+   * it saved is billed as a snapshot, and it is kept 7 days. Waits until it
+   * is saved, unless wait is false. Pausing a paused sandbox is fine.
+   */
+  async pause(options: { wait?: boolean; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<SandboxData> {
+    const res = await this.#api.call({ method: "POST", path: `/sandboxes/${enc(this.id)}/pause`, retry: "always", signal: options.signal });
+    this.data = (await res.json()) as SandboxData;
+    if (options.wait === false) return this.data;
+    const deadline = Date.now() + (options.timeoutMs ?? 3 * 60_000);
+    let interval = 250;
+    while (this.data.state === "pausing") {
+      if (Date.now() + interval > deadline) throw new SandboxError(`The sandbox ${this.id} was not saved in time`, 0, "timeout");
+      await sleep(interval, options.signal);
+      interval = Math.min(2000, interval * 2);
+      await this.refresh();
+    }
+    if (this.data.state !== "paused") {
+      const why = this.data.error ? `: ${this.data.error}` : "";
+      throw new SandboxError(`The sandbox ${this.id} ${this.data.state === "failed" ? "failed while pausing" : "ended"}${why}`, 0, "gone");
+    }
+    return this.data;
+  }
+
+  /**
+   * Resumes a paused sandbox on the machine that keeps it, with
+   * timeoutSeconds of time (default what it had), and waits until it runs
+   * unless wait is false. While its machine still saves it, this waits; when
+   * that machine is offline or full, it fails with unavailable or
+   * no_capacity: try again later. Resuming a running sandbox is fine.
+   */
+  async resume(options: { timeoutSeconds?: number; wait?: boolean; waitTimeoutMs?: number; signal?: AbortSignal } = {}): Promise<SandboxData> {
+    const json = options.timeoutSeconds === undefined ? {} : { timeout_seconds: options.timeoutSeconds };
+    const deadline = Date.now() + (options.waitTimeoutMs ?? 3 * 60_000);
+    for (;;) {
+      try {
+        const res = await this.#api.call({ method: "POST", path: `/sandboxes/${enc(this.id)}/resume`, json, retry: "always", signal: options.signal });
+        this.data = (await res.json()) as SandboxData;
+        break;
+      } catch (error) {
+        // Still being saved: it can resume once its machine says so.
+        if (!(error instanceof SandboxError) || error.code !== "pausing" || Date.now() > deadline) throw error;
+        await sleep((error.retryAfter ?? 2) * 1000, options.signal);
+      }
+    }
+    if (options.wait === false) return this.data;
+    return this.waitUntilRunning({ timeoutMs: Math.max(1000, deadline - Date.now()), signal: options.signal });
   }
 
   /** Ends it at once; its files are gone. Ending an ended sandbox is fine. */

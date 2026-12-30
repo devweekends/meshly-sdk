@@ -116,7 +116,7 @@ describe("the sandbox MCP server", () => {
     assert.deepEqual(tools.map((t) => t.name), [
       "sandbox_templates", "sandbox_create", "sandbox_status", "sandbox_list", "sandbox_exec", "sandbox_run_code",
       "sandbox_screenshot", "sandbox_write_file", "sandbox_read_file", "sandbox_list_files", "sandbox_upload", "sandbox_download",
-      "sandbox_set_timeout", "sandbox_set_internet", "sandbox_end",
+      "sandbox_set_timeout", "sandbox_set_internet", "sandbox_pause", "sandbox_resume", "sandbox_end",
     ]);
     for (const t of tools) {
       assert.ok(t.description.length > 20, t.name);
@@ -364,6 +364,28 @@ describe("the sandbox MCP server", () => {
     assert.equal(fake.boxes.get(a)?.data.end_reason, "deleted");
     assert.equal(fake.boxes.get(other.id)?.data.state, "running", "one it only used stays");
     await other.kill();
+  });
+
+  it("pauses a sandbox, keeps it when the agent goes away, and resumes it", async () => {
+    const c = connect(api);
+    const sid = sbxId((await c.tool("sandbox_create", { on_timeout: "pause", timeout_seconds: 86400 })).text);
+    assert.equal(fake.creates.at(-1)?.body.on_timeout, "pause");
+    assert.equal(fake.creates.at(-1)?.body.timeout_seconds, 86400);
+    const paused = await c.tool("sandbox_pause", { sandbox_id: sid });
+    assert.match(paused.text, /is paused \(520 MB of memory saved\): sandbox_resume/);
+    const exec = await c.tool("sandbox_exec", { sandbox_id: sid, command: "true" });
+    assert.equal(exec.isError, true);
+    assert.match(exec.text, /\(paused\)\. It is paused: resume it with sandbox_resume/);
+    assert.match((await c.tool("sandbox_list", {})).text, new RegExp(`${sid}.*paused`));
+    await c.close();
+    assert.equal(fake.boxes.get(sid)?.data.state, "paused", "a paused sandbox stays when the agent goes");
+
+    const again = connect(api);
+    const resumed = await again.tool("sandbox_resume", { sandbox_id: sid, timeout_seconds: 600 });
+    assert.match(resumed.text, /is running[\s\S]*carried on where it was paused/);
+    assert.equal(fake.boxes.get(sid)?.data.timeout_seconds, 600);
+    await again.close();
+    assert.equal(fake.boxes.get(sid)?.data.state, "ended", "resumed, it ends with the server again");
   });
 
   it("says to set the key when it has none", async () => {

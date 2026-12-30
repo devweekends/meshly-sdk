@@ -130,7 +130,7 @@ class AsyncSandboxes:
         return AsyncSandbox(self, await self._run(self.sync.get, sandbox_id))
 
     async def list(self, *, include_ended: bool = False) -> List["AsyncSandbox"]:
-        """Your sandboxes that run or start; with include_ended, also those that ended in the last 24 hours."""
+        """Your sandboxes that run, start or are paused; with include_ended, also those that ended in the last 24 hours."""
         return [AsyncSandbox(self, s) for s in await self._run(self.sync.list, include_ended=include_ended)]
 
     async def templates(self) -> List[Template]:
@@ -237,6 +237,14 @@ class AsyncSandbox:
         return self.sync.expires_at
 
     @property
+    def on_timeout(self) -> str:
+        return self.sync.on_timeout
+
+    @property
+    def paused_mb(self) -> int:
+        return self.sync.paused_mb
+
+    @property
     def internet(self) -> List[str]:
         return self.sync.internet
 
@@ -251,7 +259,7 @@ class AsyncSandbox:
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self.state in ("ended", "failed"):
+        if self.state in ("ended", "failed", "pausing", "paused"):  # paused: kept on purpose
             return
         try:
             await self.kill()
@@ -327,6 +335,14 @@ class AsyncSandbox:
     async def terminal(self, *, cols: Optional[int] = None, rows: Optional[int] = None) -> SandboxTerminal:
         """A single-use address for a terminal into it, as Sandbox.terminal gives."""
         return await self._api._run(self.sync.terminal, cols=cols, rows=rows)
+
+    async def pause(self, *, wait: bool = True, timeout: float = 180.0) -> Dict[str, Any]:
+        """Pauses it, as Sandbox.pause does."""
+        return await self._api._run(self.sync.pause, wait=wait, timeout=timeout)
+
+    async def resume(self, *, timeout_seconds: Optional[int] = None, wait: bool = True, wait_timeout: float = 180.0) -> Dict[str, Any]:
+        """Resumes it, as Sandbox.resume does."""
+        return await self._api._run(self.sync.resume, timeout_seconds=timeout_seconds, wait=wait, wait_timeout=wait_timeout)
 
     async def kill(self) -> None:
         await self._api._run(self.sync.kill)

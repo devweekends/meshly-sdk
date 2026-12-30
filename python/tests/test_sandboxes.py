@@ -217,6 +217,56 @@ class SandboxesTest(unittest.TestCase):
                 raise RuntimeError("the agent's code broke")
         self.assertEqual(self.fake.boxes[sb.id]["data"]["state"], "ended")
 
+    def test_pauses_one_keeps_it_out_of_a_with_block_and_resumes_it(self) -> None:
+        with self.api.create("python", on_timeout="pause") as sb:
+            self.assertEqual(self.fake.creates[-1]["body"]["on_timeout"], "pause")
+            self.assertEqual(sb.on_timeout, "pause")
+            sb.files.write("a.txt", "kept")
+            sb.pause()
+            self.assertEqual(sb.state, "paused")
+            self.assertEqual(sb.paused_mb, 520)
+            self.assertIsNotNone(sb.expires_at)
+            sb.pause()  # Pausing a paused sandbox is fine.
+        # A paused sandbox is kept when the block ends: it costs only its saved memory.
+        self.assertEqual(self.fake.boxes[sb.id]["data"]["state"], "paused")
+        self.assertIn(sb.id, [s.id for s in self.api.list()])
+        with self.assertRaises(SandboxError) as cm:
+            sb.exec("echo hi")
+        self.assertEqual((cm.exception.status, cm.exception.code), (409, "paused"))
+        with self.assertRaises(SandboxError) as cm:
+            sb.wait_until_running()
+        self.assertEqual(cm.exception.code, "paused")
+        sb.resume(timeout_seconds=900)
+        self.assertEqual((sb.state, sb.timeout_seconds), ("running", 900))
+        self.assertEqual(self.fake.pauses[-1]["body"], {"timeout_seconds": 900})
+        self.assertEqual(sb.paused_mb, 0)
+        self.assertEqual(sb.files.read_text("a.txt"), "kept")
+        sb.resume()  # Resuming a running sandbox is fine.
+        sb.kill()
+
+    def test_resume_waits_while_its_machine_still_saves_it(self) -> None:
+        sb = self.api.create()
+        self.assertEqual(sb.pause(wait=False)["state"], "pausing")
+        before = len(self.fake.pauses)
+        sb.resume()
+        self.assertEqual([p["state"] for p in self.fake.pauses[before:]], ["pausing", "paused"])
+        self.assertEqual(sb.state, "running")
+        sb.kill()
+
+    def test_pausing_one_still_starting_says_so_and_a_paused_one_can_be_ended(self) -> None:
+        sb = self.api.create("slow", wait=False)
+        with self.assertRaises(SandboxError) as cm:
+            sb.pause()
+        self.assertEqual((cm.exception.status, cm.exception.code), (409, "not_ready"))
+        sb.kill()
+        sb = self.api.create()
+        sb.pause()
+        sb.kill()
+        self.assertEqual((sb.state, sb.data.get("end_reason")), ("ended", "deleted"))
+        with self.assertRaises(SandboxError) as cm:
+            sb.resume()
+        self.assertEqual((cm.exception.status, cm.exception.code), (410, "gone"))
+
     def test_lists_gets_and_tells_the_templates(self) -> None:
         a, b = self.api.create(), self.api.create()
         b.kill()

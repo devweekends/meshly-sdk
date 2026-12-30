@@ -52,7 +52,7 @@ export async function startFake(): Promise<Fake> {
     const m = p.match(/^\/sandboxes\/([^/]+)(\/.*)?$/);
     const box = m ? fake.boxes.get(m[1] ?? "") : undefined;
     if (m && !box) return json(res, 404, { error: "no such sandbox", code: "not_found" });
-    const live = () => box && (box.data.state === "running" || box.data.state === "starting");
+    const live = () => box && ["running", "starting", "pausing", "paused"].includes(box.data.state);
     if (req.method === "POST" && p === "/sandboxes") {
       const b = JSON.parse((await body(req)).toString()) as Record<string, unknown>;
       const idem = req.headers["idempotency-key"] as string | undefined;
@@ -66,7 +66,7 @@ export async function startFake(): Promise<Fake> {
       const data: SandboxData = {
         id, template: String(b.template ?? "base"), image: "docker.io/library/python:3.12-slim", state: "starting",
         progress: { step: "queued", percent: 0 }, memory_mb: Number(b.memory_mb ?? (browser ? 2048 : 512)), cpus: Number(b.cpus ?? (browser ? 2 : 1)),
-        timeout_seconds: Number(b.timeout_seconds ?? 300), created_at: new Date().toISOString(),
+        timeout_seconds: Number(b.timeout_seconds ?? 300), on_timeout: b.on_timeout === "pause" ? "pause" : "end", created_at: new Date().toISOString(),
         ...(allow.length ? { internet: { allow } } : {}),
       };
       // broken fails to start; slow never does.
@@ -85,6 +85,7 @@ export async function startFake(): Promise<Fake> {
     if (!box || !m) return json(res, 404, { error: "no such path", code: "not_found" });
     const rest = m[2] ?? "";
     if (req.method === "GET" && rest === "") {
+      if (box.data.state === "pausing") Object.assign(box.data, { state: "paused", paused_mb: 520 });
       if (box.data.state === "starting" && box.polls !== -2) {
         if (box.polls < 0) Object.assign(box.data, { state: "failed", error: "its image could not be made" });
         else if (++box.polls >= 2) Object.assign(box.data, { state: "running", expires_at: new Date(Date.now() + 300_000).toISOString() });
@@ -98,6 +99,31 @@ export async function startFake(): Promise<Fake> {
       return res.end();
     }
     if (!live()) return json(res, 410, { error: "the sandbox has ended", code: "gone" });
+    // Pausing (decision 0061): it is saved by the next look; a resume while it
+    // is still saved answers pausing once.
+    if (req.method === "POST" && rest === "/pause") {
+      if (box.data.state === "starting") return json(res, 409, { error: "the sandbox is still starting", code: "not_ready" });
+      if (box.data.state === "running") Object.assign(box.data, { state: "pausing", paused_at: new Date().toISOString(), expires_at: new Date(Date.now() + 7 * 86400_000).toISOString() });
+      return json(res, 200, box.data);
+    }
+    if (req.method === "POST" && rest === "/resume") {
+      const raw = (await body(req)).toString();
+      const b = (raw ? JSON.parse(raw) : {}) as { timeout_seconds?: number };
+      if (box.data.state === "pausing") {
+        Object.assign(box.data, { state: "paused", paused_mb: 520 });
+        res.writeHead(409, { "content-type": "application/json", "retry-after": "0" });
+        return res.end(JSON.stringify({ error: "the sandbox is still pausing", code: "pausing" }));
+      }
+      if (box.data.state === "paused") {
+        Object.assign(box.data, { state: "starting", polls: 0, timeout_seconds: b.timeout_seconds ?? box.data.timeout_seconds });
+        delete box.data.paused_at;
+        delete box.data.paused_mb;
+        box.polls = 0;
+      }
+      return json(res, 200, box.data);
+    }
+    if (box.data.state === "pausing" || box.data.state === "paused")
+      return json(res, 409, { error: "the sandbox is paused: resume it first", code: "paused" });
     if (req.method === "POST" && rest === "/timeout") {
       const b = JSON.parse((await body(req)).toString()) as { timeout_seconds: number };
       box.data.timeout_seconds = b.timeout_seconds;

@@ -6,6 +6,9 @@ server: the control plane's internal/cp/sandboxes_test.go tests that.
 Templates for the tests: broken fails to start, slow never does.
 Commands: "echo X" prints X, "exit 3" fails, "both" writes to stdout and
 stderr; streamed, "lose" loses its connection and "cut" stops mid-way.
+A paused sandbox is pausing until the next look, and resuming it while it
+is pausing answers 409 pausing once, as the real one does while its machine
+saves it.
 """
 
 from __future__ import annotations
@@ -64,6 +67,8 @@ class Fake:
         self.execs: List[Dict[str, Any]] = []
         # The bodies terminal addresses were asked for with.
         self.terminals: List[Dict[str, Any]] = []
+        # Pause and resume calls: {"pause": bool, "body", "state" before}.
+        self.pauses: List[Dict[str, Any]] = []
         # Answers the next calls to a path with this status: {"path": regex,
         # "status", "times", and optionally "body" and "headers"}.
         self.fail_next: List[Dict[str, Any]] = []
@@ -115,7 +120,8 @@ class Fake:
         if h.command == "POST" and p == "/sandboxes":
             return self._create(h, json.loads(raw or b"{}"))
         if h.command == "GET" and p == "/sandboxes":
-            shown = [b["data"] for b in self.boxes.values() if q.get("all") == "1" or b["data"]["state"] in ("starting", "running")]
+            live = ("starting", "running", "pausing", "paused")
+            shown = [b["data"] for b in self.boxes.values() if q.get("all") == "1" or b["data"]["state"] in live]
             return _json(h, 200, {"sandboxes": shown})
         if h.command == "GET" and p == "/templates":
             return _json(h, 200, {"templates": TEMPLATES})
@@ -127,10 +133,14 @@ class Fake:
             self._look(box)
             return _json(h, 200, data)
         if rest == "" and h.command == "DELETE":
-            if data["state"] in ("starting", "running"):
+            if data["state"] in ("starting", "running", "pausing", "paused"):
                 data.update(state="ended", end_reason="deleted", ended_at=_now())
                 data.pop("progress", None)
             return _empty(h, 204)
+        if h.command == "POST" and rest in ("/pause", "/resume"):
+            return self._pause(h, box, rest == "/pause", json.loads(raw) if raw else {})
+        if data["state"] in ("pausing", "paused"):
+            return _json(h, 409, {"error": "the sandbox is paused: resume it first", "code": "paused"})
         if data["state"] not in ("starting", "running"):
             return _json(h, 410, {"error": "the sandbox has ended", "code": "gone"})
         body = json.loads(raw) if raw and rest in ("/timeout", "/internet", "/exec", "/terminals") else {}
@@ -195,6 +205,7 @@ class Fake:
             "memory_mb": b.get("memory_mb", 2048 if browser else 512),
             "cpus": b.get("cpus", 2 if browser else 1),
             "timeout_seconds": b.get("timeout_seconds", 300),
+            "on_timeout": b.get("on_timeout", "end"),
             "created_at": _now(),
         }
         if b.get("metadata"):
@@ -207,8 +218,34 @@ class Fake:
             self._by_idem[idem] = sid
         return _json(h, 201, data)
 
+    def _pause(self, h: BaseHTTPRequestHandler, box: Dict[str, Any], pause: bool, b: Dict[str, Any]) -> None:
+        d = box["data"]
+        self.pauses.append({"pause": pause, "body": b, "state": d["state"]})
+        if d["state"] not in ("starting", "running", "pausing", "paused"):
+            return _json(h, 410, {"error": "the sandbox has ended", "code": "gone"})
+        if pause:
+            if d["state"] == "starting":
+                return _json(h, 409, {"error": "the sandbox is still starting", "code": "not_ready"})
+            if d["state"] == "running":
+                d.update(state="pausing", paused_at=_now(), expires_at=_now(7 * 86400))
+            return _json(h, 200, d)
+        if d["state"] == "pausing":
+            d.update(state="paused", paused_mb=d["memory_mb"] + 8)  # saved by the time it is asked again
+            return _json(h, 409, {"error": "the sandbox is still being paused", "code": "pausing"}, {"Retry-After": "0"})
+        if d["state"] == "paused":
+            if "timeout_seconds" in b:
+                d["timeout_seconds"] = b["timeout_seconds"]
+            for k in ("paused_at", "paused_mb", "expires_at"):
+                d.pop(k, None)
+            d.update(state="starting", progress={"step": "resume", "percent": 0})
+            box["polls"] = 0
+        return _json(h, 200, d)
+
     def _look(self, box: Dict[str, Any]) -> None:
         d = box["data"]
+        if d["state"] == "pausing":
+            d.update(state="paused", paused_mb=d["memory_mb"] + 8)
+            return
         if d["state"] != "starting" or box["polls"] == -2:
             return
         if box["polls"] == -1:

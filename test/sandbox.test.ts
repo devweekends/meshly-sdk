@@ -149,6 +149,29 @@ describe("Sandboxes", () => {
     await assert.rejects(starting.terminal(), isError(410, "gone"));
   });
 
+  it("pauses one and resumes it, waiting while it is saved", async () => {
+    const sb = await api.create({ template: "python", onTimeout: "pause" });
+    assert.equal(fake.creates.at(-1)?.body.on_timeout, "pause");
+    assert.equal(sb.data.on_timeout, "pause");
+    const paused = await sb.pause();
+    assert.equal(paused.state, "paused");
+    assert.equal(paused.paused_mb, 520);
+    await assert.rejects(sb.exec("true"), isError(409, "paused"));
+    await assert.rejects(sb.waitUntilRunning(), isError(0, "paused"));
+    assert.equal((await sb.pause()).state, "paused", "pausing a paused sandbox is fine");
+    const running = await sb.resume({ timeoutSeconds: 900 });
+    assert.equal(running.state, "running");
+    assert.equal(running.timeout_seconds, 900);
+    assert.equal((await sb.exec("true")).exitCode, 3);
+
+    // A resume while its machine still saves it waits, and goes on.
+    await sb.pause({ wait: false });
+    assert.equal(sb.state, "pausing");
+    assert.equal((await sb.resume({ wait: false })).state, "starting");
+    assert.equal((await sb.waitUntilRunning()).state, "running");
+    await sb.kill();
+  });
+
   it("lists sandboxes and templates", async () => {
     assert.ok((await api.list()).length > 0);
     const templates = await api.templates();

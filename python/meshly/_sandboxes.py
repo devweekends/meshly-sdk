@@ -277,6 +277,7 @@ class Sandboxes:
         memory_mb: Optional[int] = None,
         cpus: Optional[int] = None,
         timeout_seconds: Optional[int] = None,
+        on_timeout: Optional[str] = None,
         metadata: Optional[Mapping[str, str]] = None,
         internet: Union[Iterable[str], Mapping[str, Iterable[str]], None] = None,
         wait: bool = True,
@@ -290,7 +291,9 @@ class Sandboxes:
         one leave it out and give image (any image with a tag or digest), with
         packages and a build script run once when it is made. memory_mb is
         512, 1024, 2048 or 4096 and cpus 1 or 2 (the template's by default).
-        timeout_seconds is how long it lives once running, 10 to 3600 (300).
+        timeout_seconds is how long it lives once running, 10 to 86400 (300).
+        on_timeout is what its time running out does: "end" (the default), or
+        "pause", so resume() carries on later (decision 0061).
         internet names the websites it may reach: "pypi.org", "*.github.com"
         (its subdomains) or "*" for all; none by default.
 
@@ -314,6 +317,8 @@ class Sandboxes:
             body["cpus"] = cpus
         if timeout_seconds is not None:
             body["timeout_seconds"] = timeout_seconds
+        if on_timeout is not None:
+            body["on_timeout"] = on_timeout
         if metadata is not None:
             body["metadata"] = dict(metadata)
         if internet is not None:
@@ -347,7 +352,7 @@ class Sandboxes:
         return Sandbox(self, self._data(sandbox_id))
 
     def list(self, *, include_ended: bool = False) -> List["Sandbox"]:
-        """Your sandboxes that run or start; with include_ended, also those that ended in the last 24 hours."""
+        """Your sandboxes that run, start or are paused; with include_ended, also those that ended in the last 24 hours."""
         res = self._call("GET", "/sandboxes" + ("?all=1" if include_ended else ""), retry="always")
         return [Sandbox(self, d) for d in _read_json(res).get("sandboxes", [])]
 
@@ -444,7 +449,7 @@ class Sandbox:
 
     @property
     def state(self) -> str:
-        """starting, running, ended or failed."""
+        """starting, running, pausing, paused, ended or failed."""
         return str(self.data.get("state", ""))
 
     @property
@@ -464,9 +469,20 @@ class Sandbox:
         return int(self.data.get("timeout_seconds") or 0)
 
     @property
+    def on_timeout(self) -> str:
+        """What its time running out does: end, or pause."""
+        return str(self.data.get("on_timeout") or "end")
+
+    @property
     def expires_at(self) -> Optional[str]:
-        """A running sandbox: when it ends unless its time is changed (RFC 3339)."""
+        """A running sandbox: when its time runs out unless it is changed; a
+        paused one: when it ends unless it is resumed (RFC 3339)."""
         return self.data.get("expires_at")
+
+    @property
+    def paused_mb(self) -> int:
+        """A paused sandbox: the memory it saved, in MB, billed as a snapshot."""
+        return int(self.data.get("paused_mb") or 0)
 
     @property
     def internet(self) -> List[str]:
@@ -484,7 +500,8 @@ class Sandbox:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self.state in ("ended", "failed"):
+        # A sandbox paused in the block is kept on purpose: resume() it later.
+        if self.state in ("ended", "failed", "pausing", "paused"):
             return
         try:
             self.kill()
@@ -508,6 +525,8 @@ class Sandbox:
         while True:
             if self.state == "running":
                 return self.data
+            if self.state in ("pausing", "paused"):
+                raise SandboxError(f"The sandbox {self.id} is paused: resume() it first", 0, "paused")
             if self.state != "starting":
                 why = f": {self.data['error']}" if self.data.get("error") else ""
                 raise SandboxError(f"The sandbox {self.id} {'failed' if self.state == 'failed' else 'ended'}{why}", 0, "gone")
@@ -628,7 +647,7 @@ class Sandbox:
         )
 
     def set_timeout(self, timeout_seconds: int) -> Dict[str, Any]:
-        """Changes how long it lives: timeout_seconds from now (10 to 3600). On a
+        """Changes how long it lives: timeout_seconds from now (10 to 86400). On a
         community machine more time holds more credits."""
         res = self._api._call(
             "POST", f"/sandboxes/{_q(self.id)}/timeout", body={"timeout_seconds": timeout_seconds}, retry="always"
@@ -663,6 +682,52 @@ class Sandbox:
             body["rows"] = int(rows)
         r = _read_json(self._api._call("POST", f"/sandboxes/{_q(self.id)}/terminals", body=body, retry="always"))
         return SandboxTerminal(url=str(r.get("url", "")), expires_at=str(r.get("expires_at", "")))
+
+    def pause(self, *, wait: bool = True, timeout: float = 180.0) -> Dict[str, Any]:
+        """Pauses it (decision 0061): its machine saves its memory and its disk
+        and switches it off, and resume() carries on where it was, with the
+        programs it ran. Its CPUs and memory cost nothing while it is paused;
+        the memory it saved is billed as a snapshot, and it is kept 7 days.
+        Waits until it is saved, unless wait is False. Pausing a paused
+        sandbox is fine."""
+        self.data = _read_json(self._api._call("POST", f"/sandboxes/{_q(self.id)}/pause", retry="always"))
+        if not wait:
+            return self.data
+        deadline = time.monotonic() + timeout
+        delay = 0.25
+        while self.state == "pausing":
+            if time.monotonic() + delay > deadline:
+                raise SandboxError(f"The sandbox {self.id} was not saved in time", 0, "timeout")
+            time.sleep(delay)
+            delay = min(2.0, delay * 2)
+            self.refresh()
+        if self.state != "paused":
+            why = f": {self.data['error']}" if self.data.get("error") else ""
+            what = "failed while pausing" if self.state == "failed" else "ended"
+            raise SandboxError(f"The sandbox {self.id} {what}{why}", 0, "gone")
+        return self.data
+
+    def resume(self, *, timeout_seconds: Optional[int] = None, wait: bool = True, wait_timeout: float = 180.0) -> Dict[str, Any]:
+        """Resumes a paused sandbox on the machine that keeps it, with
+        timeout_seconds of time (default what it had), and waits until it runs
+        unless wait is False. While its machine still saves it, this waits;
+        when that machine is offline or full, it raises SandboxError with
+        unavailable or no_capacity: try again later. Resuming a running
+        sandbox is fine."""
+        body: Dict[str, Any] = {} if timeout_seconds is None else {"timeout_seconds": timeout_seconds}
+        deadline = time.monotonic() + wait_timeout
+        while True:
+            try:
+                self.data = _read_json(self._api._call("POST", f"/sandboxes/{_q(self.id)}/resume", body=body, retry="always"))
+                break
+            except SandboxError as e:
+                # Still being saved: it can resume once its machine says so.
+                if e.code != "pausing" or time.monotonic() > deadline:
+                    raise
+                time.sleep(e.retry_after if e.retry_after is not None else 2.0)
+        if not wait:
+            return self.data
+        return self.wait_until_running(timeout=max(1.0, deadline - time.monotonic()))
 
     def kill(self) -> None:
         """Ends it at once; its files are gone. Ending an ended sandbox is fine."""

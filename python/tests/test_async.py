@@ -131,6 +131,16 @@ class AsyncSandboxesTest(unittest.IsolatedAsyncioTestCase):
         assert made is not None
         self.assertEqual((made["state"], made.get("end_reason")), ("ended", "deleted"))
 
+    async def test_pauses_and_resumes_and_async_with_keeps_a_paused_one(self) -> None:
+        async with self.api.create("python", on_timeout="pause") as sb:
+            self.assertEqual(sb.on_timeout, "pause")
+            await sb.pause()
+            self.assertEqual((sb.state, sb.paused_mb), ("paused", 520))
+        self.assertEqual(self.fake.boxes[sb.id]["data"]["state"], "paused")
+        await sb.resume(timeout_seconds=600)
+        self.assertEqual((sb.state, sb.timeout_seconds), ("running", 600))
+        await sb.kill()
+
     async def test_gets_lists_and_tells_the_templates(self) -> None:
         sb = await self.api.create()
         self.assertEqual((await self.api.get(sb.id)).id, sb.id)

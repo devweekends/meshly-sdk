@@ -30,7 +30,8 @@ Run shell commands with sandbox_exec, or a whole script with sandbox_run_code. C
 A sandbox has no internet unless sandbox_create's internet names the websites it may reach: pypi.org, *.github.com (its subdomains) or * for every website. Change them on a running sandbox with sandbox_set_internet. Without them, pip install, npm install and downloads fail: use what its template has, or make a custom one with sandbox_create's image and packages (installed once, with internet, when the template is made).
 To see a web page, start a browser sandbox and call sandbox_screenshot with its address: a website the sandbox may reach, a server running in the sandbox (http://localhost:8000) or an HTML file in it. It answers the picture. To click, type or read a page, run a Playwright for Python script in the browser sandbox with sandbox_run_code.
 Move files from and to this computer with sandbox_upload and sandbox_download, or write and read text files with sandbox_write_file and sandbox_read_file.
-Every minute a sandbox runs costs credits: end it with sandbox_end when the task is done. It also ends when its time runs out (sandbox_create's timeout_seconds, changed with sandbox_set_timeout) and when this server stops.`;
+Every minute a sandbox runs costs credits: end it with sandbox_end when the task is done. It also ends when its time runs out (sandbox_create's timeout_seconds, changed with sandbox_set_timeout) and when this server stops.
+To keep a sandbox for later without paying for its CPUs, pause it with sandbox_pause: its machine saves it, and sandbox_resume carries on where it was, with the programs it ran, even after this server restarts. A paused sandbox is kept 7 days.`;
 
 const DEFAULT_TIMEOUT = 600; // a sandbox's life, in seconds, unless the agent asks otherwise
 const CREATE_WAIT_MS = 120_000; // how long sandbox_create waits for it to run
@@ -167,7 +168,12 @@ const TOOLS: Tool[] = [
       build: { type: "string", description: "A custom template: a shell script run once, with internet, when it is made (for example pip install some-package)." },
       memory_mb: { type: "integer", enum: [512, 1024, 2048, 4096], description: "Memory. Default the template's: 512, and 2048 for browser (which needs 1024 or more)." },
       cpus: { type: "integer", enum: [1, 2], description: "CPUs. Default the template's: 1, and 2 for browser." },
-      timeout_seconds: { type: "integer", minimum: 10, maximum: 3600, description: `How long it lives, in seconds. Default ${DEFAULT_TIMEOUT}.` },
+      timeout_seconds: { type: "integer", minimum: 10, maximum: 86400, description: `How long it lives, in seconds. Default ${DEFAULT_TIMEOUT}.` },
+      on_timeout: {
+        type: "string",
+        enum: ["end", "pause"],
+        description: "What its time running out does: end it (the default), or pause it, so sandbox_resume carries on later.",
+      },
       internet: {
         type: "array",
         items: { type: "string" },
@@ -190,6 +196,7 @@ const TOOLS: Tool[] = [
           ...(num(a, "memory_mb") !== undefined ? { memoryMb: num(a, "memory_mb") } : {}),
           ...(num(a, "cpus") !== undefined ? { cpus: num(a, "cpus") } : {}),
           timeoutSeconds: num(a, "timeout_seconds") ?? DEFAULT_TIMEOUT,
+          ...(str(a, "on_timeout") !== undefined ? { onTimeout: str(a, "on_timeout") as "end" | "pause" } : {}),
           metadata: { client: SERVER_NAME },
           ...(Array.isArray(a.internet) && a.internet.length ? { internet: { allow: a.internet as string[] } } : {}),
         },
@@ -205,7 +212,7 @@ const TOOLS: Tool[] = [
   {
     name: "sandbox_status",
     title: "Look at a sandbox",
-    description: "Says how a sandbox is: starting (and how far), running (and when it ends), ended or failed. With wait_seconds, waits that long for a starting one to run.",
+    description: "Says how a sandbox is: starting (and how far), running (and when it ends), pausing, paused, ended or failed. With wait_seconds, waits that long for a starting one to run.",
     properties: {
       sandbox_id: id,
       wait_seconds: { type: "integer", minimum: 0, maximum: MAX_STATUS_WAIT, description: "Wait up to this long for it to run. Default 0." },
@@ -223,13 +230,13 @@ const TOOLS: Tool[] = [
   {
     name: "sandbox_list",
     title: "List sandboxes",
-    description: "Lists your sandboxes that run or start; with all, also those that ended in the last 24 hours.",
+    description: "Lists your sandboxes that run, start or are paused; with all, also those that ended in the last 24 hours.",
     properties: { all: { type: "boolean", description: "Also those that ended. Default false." } },
     required: [],
     annotations: { readOnlyHint: true, openWorldHint: true },
     async run(a, s) {
       const list = await s.sdk().list({ all: a.all === true });
-      if (!list.length) return a.all === true ? "No sandboxes in the last 24 hours." : "No sandboxes run now.";
+      if (!list.length) return a.all === true ? "No sandboxes in the last 24 hours." : "No sandboxes run or are paused now.";
       return list.map((d) => describe(d).replace(/\n/g, "; ")).join("\n");
     },
   },
@@ -457,7 +464,7 @@ const TOOLS: Tool[] = [
     name: "sandbox_set_timeout",
     title: "Change a sandbox's time",
     description: "Changes when a running sandbox ends: timeout_seconds from now.",
-    properties: { sandbox_id: id, timeout_seconds: { type: "integer", minimum: 10, maximum: 3600, description: "Seconds from now." } },
+    properties: { sandbox_id: id, timeout_seconds: { type: "integer", minimum: 10, maximum: 86400, description: "Seconds from now." } },
     required: ["sandbox_id", "timeout_seconds"],
     annotations: { idempotentHint: true, openWorldHint: true },
     async run(a, s) {
@@ -481,6 +488,42 @@ const TOOLS: Tool[] = [
       const sb = await s.box(str(a, "sandbox_id") ?? "");
       const d = await sb.setInternet(a.allow as string[]);
       return d.internet ? describe(d) : `${describe(d)}\nIt has no internet now.`;
+    },
+  },
+  {
+    name: "sandbox_pause",
+    title: "Pause a sandbox",
+    description:
+      "Pauses a running sandbox: its machine saves its memory and disk and switches it off, so nothing in it runs and its CPUs cost nothing. " +
+      "sandbox_resume carries on where it was, with the programs it ran and its files. Its saved memory is billed as storage, and it is kept 7 days. " +
+      "A paused sandbox is not ended when this server stops: end it with sandbox_end once it is no longer needed.",
+    properties: { sandbox_id: id },
+    required: ["sandbox_id"],
+    annotations: { idempotentHint: true, openWorldHint: true },
+    async run(a, s, signal) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      const d = await sb.pause({ signal });
+      s.made.delete(sb.id); // kept on purpose: not ended when this server stops
+      return describe(d);
+    },
+  },
+  {
+    name: "sandbox_resume",
+    title: "Resume a sandbox",
+    description:
+      "Resumes a paused sandbox where it was, on the machine that keeps it, and waits until it runs, usually a few seconds. " +
+      "If that machine is offline or full, it says so: try again later.",
+    properties: {
+      sandbox_id: id,
+      timeout_seconds: { type: "integer", minimum: 10, maximum: 86400, description: "How long it lives from now, in seconds. Default the time it had." },
+    },
+    required: ["sandbox_id"],
+    annotations: { idempotentHint: true, openWorldHint: true },
+    async run(a, s, signal) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      const d = await sb.resume({ ...(num(a, "timeout_seconds") !== undefined ? { timeoutSeconds: num(a, "timeout_seconds") } : {}), signal });
+      s.made.add(sb.id); // ended when this server stops, unless paused again
+      return `${describe(d)}\nIt carried on where it was paused.`;
     },
   },
   {
@@ -546,7 +589,15 @@ function describe(d: SandboxData): string {
     const left = Math.max(0, Math.round((Date.parse(d.expires_at) - Date.now()) / 1000));
     lines.push(`It ends in ${left >= 120 ? `${Math.round(left / 60)} minutes` : `${left} seconds`} unless its time is changed.`);
   }
-  if (d.state === "ended") lines.push(d.end_reason === "timeout" ? "Its time ran out." : "It was ended.");
+  if (d.state === "pausing") lines.push("Its machine is saving it.");
+  if (d.state === "paused") {
+    const saved = d.paused_mb ? ` (${d.paused_mb} MB of memory saved)` : "";
+    lines.push(`It is paused${saved}: sandbox_resume carries on where it was.${d.expires_at ? ` It ends ${d.expires_at} unless it is resumed.` : ""}`);
+  }
+  if (d.state === "ended")
+    lines.push(
+      d.end_reason === "timeout" ? "Its time ran out." : d.end_reason === "paused_too_long" ? "It was paused for 7 days." : d.end_reason === "no_credits" ? "The account ran out of credits." : "It was ended.",
+    );
   if (d.error) lines.push(`Why: ${d.error}`);
   if (d.internet && (d.state === "running" || d.state === "starting")) {
     lines.push(d.internet.allow.includes("*") ? "It may reach every website." : `It may reach these websites: ${d.internet.allow.join(", ")}.`);
@@ -603,6 +654,9 @@ const HINTS: Record<string, string> = {
   unauthorized: "The sandbox key is wrong or was deleted: make a new one on the dashboard's Sandboxes page and set MESHLY_SANDBOX_KEY",
   not_found: "Check the sandbox's id with sandbox_list, or the path with sandbox_list_files",
   not_ready: "It is still starting: call sandbox_status with wait_seconds",
+  paused: "It is paused: resume it with sandbox_resume",
+  pausing: "Its machine is still saving it: try again in a moment",
+  not_supported: "Its machine can't pause sandboxes yet: end it with sandbox_end when you are done, or keep it running",
   gone: "This sandbox has ended and its files are gone: start a new one with sandbox_create",
   no_capacity: "No machine has room for it now: try again in a minute, or with less memory",
   unavailable: "No machine can run it now; if this goes on, the platform's admin has to look at the sandbox machines",
