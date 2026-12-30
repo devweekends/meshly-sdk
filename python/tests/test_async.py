@@ -152,6 +152,16 @@ class AsyncSandboxesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await sb.list_previews(), [])
         await sb.kill()
 
+    async def test_keeps_api_keys(self) -> None:
+        k = await self.api.set_secret("GITHUB_TOKEN", "ghp_x", hosts=("github.com", "*.github.com"))
+        self.assertEqual(k.hosts, ("github.com", "*.github.com"))
+        sb = await self.api.create("base", secrets=["GITHUB_TOKEN"])
+        self.assertEqual(sb.secrets, ["GITHUB_TOKEN"])
+        await sb.kill()
+        self.assertEqual([s.name for s in await self.api.secrets()], ["GITHUB_TOKEN"])
+        await self.api.delete_secret("GITHUB_TOKEN")
+        self.assertEqual(await self.api.secrets(), [])
+
     async def test_gets_lists_and_tells_the_templates(self) -> None:
         sb = await self.api.create()
         self.assertEqual((await self.api.get(sb.id)).id, sb.id)

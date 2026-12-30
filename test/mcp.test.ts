@@ -114,7 +114,7 @@ describe("the sandbox MCP server", () => {
     const c = connect(api);
     const tools = (await c.call("tools/list")).result.tools as { name: string; description: string; inputSchema: any; annotations: any }[];
     assert.deepEqual(tools.map((t) => t.name), [
-      "sandbox_templates", "sandbox_create", "sandbox_status", "sandbox_list", "sandbox_exec", "sandbox_run_code",
+      "sandbox_templates", "sandbox_secrets", "sandbox_create", "sandbox_status", "sandbox_list", "sandbox_exec", "sandbox_run_code",
       "sandbox_screenshot", "sandbox_write_file", "sandbox_read_file", "sandbox_list_files", "sandbox_upload", "sandbox_download",
       "sandbox_set_timeout", "sandbox_set_internet", "sandbox_preview", "sandbox_close_preview", "sandbox_pause", "sandbox_resume", "sandbox_end",
     ]);
@@ -400,6 +400,21 @@ describe("the sandbox MCP server", () => {
     assert.equal((await c.tool("sandbox_close_preview", { sandbox_id: sid, port: 5173 })).text, `Port 5173 of ${sid} is no longer shared.`);
     assert.deepEqual(fake.boxes.get(sid)?.data.previews, []);
     await c.close();
+  });
+
+  it("names the person's API keys, and starts a sandbox with one", async () => {
+    const c = connect(api);
+    assert.match((await c.tool("sandbox_secrets", {})).text, /keeps no API keys/);
+    await api.secrets.set("OPENAI_API_KEY", { value: "sk-x", hosts: ["api.openai.com"] });
+    const list = await c.tool("sandbox_secrets", {});
+    assert.equal(list.text, "- OPENAI_API_KEY: for api.openai.com");
+    assert.equal(list.text.includes("sk-x"), false);
+    const made = await c.tool("sandbox_create", { template: "python", secrets: ["OPENAI_API_KEY"] });
+    assert.match(made.text, /API keys: OPENAI_API_KEY/);
+    assert.doesNotMatch(made.text, /no internet/);
+    assert.deepEqual(fake.creates.at(-1)?.body.secrets, ["OPENAI_API_KEY"]);
+    await c.close();
+    await api.secrets.delete("OPENAI_API_KEY");
   });
 
   it("says to set the key when it has none", async () => {

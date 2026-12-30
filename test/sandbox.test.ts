@@ -223,4 +223,25 @@ describe("Sandboxes", () => {
     await sb.kill();
     await assert.rejects(sb.preview(5173), isError(410, "gone"));
   });
+
+  it("keeps API keys a sandbox uses without holding them", async () => {
+    await assert.rejects(api.secrets.set("OPENAI_API_KEY", { value: "sk-x" }), isError(400, "invalid_request"), "a new key needs its websites");
+    const k = await api.secrets.set("OPENAI_API_KEY", { value: "sk-x", hosts: ["api.openai.com"] });
+    assert.deepEqual([k.name, k.hosts], ["OPENAI_API_KEY", ["api.openai.com"]]);
+    assert.equal(fake.secrets.get("OPENAI_API_KEY")?.value, "sk-x");
+    await api.secrets.set("OPENAI_API_KEY", { value: "sk-new" });
+    assert.deepEqual(fake.secrets.get("OPENAI_API_KEY"), { value: "sk-new", hosts: ["api.openai.com"] }, "a new value keeps its websites");
+    assert.deepEqual((await api.secrets.list()).map((x) => x.name), ["OPENAI_API_KEY"]);
+    assert.equal(JSON.stringify(await api.secrets.list()).includes("sk-new"), false, "the list never shows a value");
+
+    await assert.rejects(api.create({ secrets: ["NOPE"] }), isError(400, "invalid_request"));
+    const sb = await api.create({ template: "python", secrets: ["OPENAI_API_KEY"] });
+    assert.deepEqual(fake.creates.at(-1)?.body.secrets, ["OPENAI_API_KEY"]);
+    assert.deepEqual(sb.data.secrets, ["OPENAI_API_KEY"]);
+    await sb.kill();
+
+    await api.secrets.delete("OPENAI_API_KEY");
+    await api.secrets.delete("OPENAI_API_KEY"); // deleting a deleted one is fine
+    assert.deepEqual(await api.secrets.list(), []);
+  });
 });

@@ -63,6 +63,8 @@ class Fake:
 
     def __init__(self) -> None:
         self.boxes: Dict[str, Dict[str, Any]] = {}
+        # The API keys kept: name to {"value", "hosts"}.
+        self.secrets: Dict[str, Dict[str, Any]] = {}
         self.creates: List[Dict[str, Any]] = []
         self.execs: List[Dict[str, Any]] = []
         # The bodies terminal addresses were asked for with.
@@ -117,6 +119,9 @@ class Fake:
         box = self.boxes.get(m.group(1)) if m else None
         if m and box is None:
             return _json(h, 404, {"error": "no such sandbox", "code": "not_found"})
+        sm = re.match(r"^/secrets(?:/([^/]+))?$", p)
+        if sm:
+            return self._secret(h, sm.group(1) or "", json.loads(raw) if raw else {})
         if h.command == "POST" and p == "/sandboxes":
             return self._create(h, json.loads(raw or b"{}"))
         if h.command == "GET" and p == "/sandboxes":
@@ -192,6 +197,10 @@ class Fake:
             return _json(h, 200, self.boxes[self._by_idem[idem]]["data"])
         if b.get("template") == "rust":
             return _json(h, 400, {"error": "template is base, python, node or browser", "code": "invalid_request", "field": "template"})
+        secrets = b.get("secrets") or []
+        missing = next((s for s in secrets if s not in self.secrets), None)
+        if missing:
+            return _json(h, 400, {"error": f"you keep no key named {missing}", "code": "invalid_request", "field": "secrets"})
         allow = (b.get("internet") or {}).get("allow") or []
         if any(" " in a for a in allow):
             return _json(h, 400, {"error": "internet.allow: not a website's name", "code": "invalid_request", "field": "internet"})
@@ -214,11 +223,33 @@ class Fake:
             data["metadata"] = b["metadata"]
         if allow:
             data["internet"] = {"allow": allow}
+        if secrets:
+            data["secrets"] = list(dict.fromkeys(secrets))
         polls = {"broken": -1, "slow": -2}.get(b.get("template", ""), 0)
         self.boxes[sid] = {"data": data, "polls": polls, "files": {}}
         if idem:
             self._by_idem[idem] = sid
         return _json(h, 201, data)
+
+    def _secret(self, h: BaseHTTPRequestHandler, name: str, b: Dict[str, Any]) -> None:
+        def view(n: str) -> Dict[str, Any]:
+            return {"name": n, "hosts": self.secrets[n]["hosts"], "created_at": _now(), "updated_at": _now()}
+
+        if h.command == "GET" and not name:
+            return _json(h, 200, {"secrets": [view(n) for n in sorted(self.secrets)]})
+        if h.command == "DELETE" and name:
+            if self.secrets.pop(name, None) is None:
+                return _json(h, 404, {"error": f"you keep no key named {name}", "code": "not_found"})
+            return _json(h, 200, {"deleted": name})
+        if h.command == "PUT" and name:
+            had = self.secrets.get(name)
+            if had is None and ("value" not in b or "hosts" not in b):
+                return _json(h, 400, {"error": "a new key needs its value and its websites", "code": "invalid_request"})
+            if "*" in (b.get("hosts") or []):
+                return _json(h, 400, {"error": "a key is for named websites, not *", "code": "invalid_request"})
+            self.secrets[name] = {"value": b.get("value", (had or {}).get("value")), "hosts": b.get("hosts", (had or {}).get("hosts"))}
+            return _json(h, 200 if had else 201, view(name))
+        return _json(h, 404, {"error": "no such path", "code": "not_found"})
 
     def _preview(self, h: BaseHTTPRequestHandler, data: Dict[str, Any], rest: str, b: Dict[str, Any]) -> None:
         """Preview links (decision 0062): a paused sandbox keeps its links."""

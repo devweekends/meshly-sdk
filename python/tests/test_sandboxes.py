@@ -297,6 +297,27 @@ class SandboxesTest(unittest.TestCase):
             sb.preview(5173)
         self.assertEqual((cm.exception.status, cm.exception.code), (410, "gone"))
 
+    def test_keeps_api_keys_a_sandbox_uses_without_holding_them(self) -> None:
+        with self.assertRaises(SandboxError) as cm:
+            self.api.set_secret("OPENAI_API_KEY", "sk-x")  # A new key needs its websites.
+        self.assertEqual((cm.exception.status, cm.exception.code), (400, "invalid_request"))
+        k = self.api.set_secret("OPENAI_API_KEY", "sk-x", hosts=["api.openai.com"])
+        self.assertEqual((k.name, k.hosts), ("OPENAI_API_KEY", ("api.openai.com",)))
+        self.api.set_secret("OPENAI_API_KEY", "sk-new")
+        self.assertEqual(self.fake.secrets["OPENAI_API_KEY"], {"value": "sk-new", "hosts": ["api.openai.com"]})
+        self.assertEqual([s.name for s in self.api.secrets()], ["OPENAI_API_KEY"])
+        self.assertNotIn("sk-new", repr(self.api.secrets()))
+        with self.assertRaises(SandboxError) as cm:
+            self.api.create("python", secrets=["NOPE"])
+        self.assertEqual((cm.exception.code, cm.exception.field), ("invalid_request", "secrets"))
+        sb = self.api.create("python", secrets=["OPENAI_API_KEY"])
+        self.assertEqual(self.fake.creates[-1]["body"]["secrets"], ["OPENAI_API_KEY"])
+        self.assertEqual(sb.secrets, ["OPENAI_API_KEY"])
+        sb.kill()
+        self.api.delete_secret("OPENAI_API_KEY")
+        self.api.delete_secret("OPENAI_API_KEY")  # Deleting a deleted one is fine.
+        self.assertEqual(self.api.secrets(), [])
+
     def test_lists_gets_and_tells_the_templates(self) -> None:
         a, b = self.api.create(), self.api.create()
         b.kill()

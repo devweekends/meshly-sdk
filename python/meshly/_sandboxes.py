@@ -159,6 +159,27 @@ class Preview:
 
 
 @dataclass(frozen=True)
+class Secret:
+    """One of your API keys (decision 0063), without its value: that is
+    never shown again."""
+
+    name: str
+    #: The websites it is for: "api.openai.com", or "*.example.com".
+    hosts: Tuple[str, ...] = ()
+    created_at: str = ""
+    updated_at: str = ""
+
+    @staticmethod
+    def _of(d: Dict[str, Any]) -> "Secret":
+        return Secret(
+            name=str(d.get("name", "")),
+            hosts=tuple(str(h) for h in d.get("hosts") or ()),
+            created_at=str(d.get("created_at", "")),
+            updated_at=str(d.get("updated_at", "")),
+        )
+
+
+@dataclass(frozen=True)
 class Template:
     """A built-in template, with the size its sandboxes get unless they ask for another."""
 
@@ -305,6 +326,7 @@ class Sandboxes:
         on_timeout: Optional[str] = None,
         metadata: Optional[Mapping[str, str]] = None,
         internet: Union[Iterable[str], Mapping[str, Iterable[str]], None] = None,
+        secrets: Optional[Iterable[str]] = None,
         wait: bool = True,
         wait_timeout: float = 1200.0,
         on_progress: Optional[Progress] = None,
@@ -320,7 +342,11 @@ class Sandboxes:
         on_timeout is what its time running out does: "end" (the default), or
         "pause", so resume() carries on later (decision 0061).
         internet names the websites it may reach: "pypi.org", "*.github.com"
-        (its subdomains) or "*" for all; none by default.
+        (its subdomains) or "*" for all; none by default. secrets names your
+        API keys (set_secret) its programs may use (decision 0063): each
+        one's variable holds a placeholder, never the key, and its machine
+        puts the key in its HTTPS calls to the key's websites, which it may
+        reach even when they aren't in internet.
 
         It raises SandboxError when it fails to start. When waiting stops
         early (it doesn't start within wait_timeout seconds, or the wait is
@@ -349,6 +375,8 @@ class Sandboxes:
         if internet is not None:
             allow = internet.get("allow", ()) if isinstance(internet, Mapping) else internet
             body["internet"] = {"allow": [str(a) for a in allow]}
+        if secrets is not None:
+            body["secrets"] = [str(s) for s in secrets]
         res = self._call(
             "POST",
             "/sandboxes",
@@ -384,6 +412,32 @@ class Sandboxes:
     def templates(self) -> List[Template]:
         res = self._call("GET", "/templates", retry="always")
         return [Template._of(t) for t in _read_json(res).get("templates", [])]
+
+    def set_secret(self, name: str, value: Optional[str] = None, *, hosts: Optional[Iterable[str]] = None) -> Secret:
+        """Keeps an API key for sandboxes (decision 0063), or changes one: a
+        new key needs its value and its hosts (the websites it is for, such
+        as ["api.openai.com"]); a key you keep takes either or both. Running
+        sandboxes with it use a new value within seconds. Set keys from your
+        own code, never from a prompt."""
+        body: Dict[str, Any] = {}
+        if value is not None:
+            body["value"] = value
+        if hosts is not None:
+            body["hosts"] = [str(h) for h in hosts]
+        return Secret._of(_read_json(self._call("PUT", f"/secrets/{_q(name)}", body=body, retry="always")))
+
+    def secrets(self) -> List[Secret]:
+        """Your API keys' names and websites, by name."""
+        return [Secret._of(s) for s in _read_json(self._call("GET", "/secrets", retry="always")).get("secrets") or ()]
+
+    def delete_secret(self, name: str) -> None:
+        """Deletes an API key: sandboxes with it no longer get it added.
+        Deleting one you don't keep is fine."""
+        try:
+            _read(self._call("DELETE", f"/secrets/{_q(name)}", retry="always"))
+        except SandboxError as e:
+            if e.code != "not_found":
+                raise
 
     def _data(self, sandbox_id: str) -> Dict[str, Any]:
         return _read_json(self._call("GET", f"/sandboxes/{_q(sandbox_id)}", retry="always"))
@@ -518,6 +572,11 @@ class Sandbox:
     def previews(self) -> List[Preview]:
         """Its shared ports' links, as it was last seen (list_previews() asks again)."""
         return [Preview._of(p) for p in self.data.get("previews") or ()]
+
+    @property
+    def secrets(self) -> List[str]:
+        """The names of the API keys it was made with (decision 0063)."""
+        return [str(s) for s in self.data.get("secrets") or ()]
 
     @property
     def metadata(self) -> Dict[str, str]:

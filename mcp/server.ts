@@ -28,6 +28,7 @@ const INSTRUCTIONS = `Meshly sandboxes are throw-away Linux computers (microVMs)
 Start one with sandbox_create. The templates are python (Python 3.12 with numpy, pandas, matplotlib, seaborn, scipy, scikit-learn, requests, pillow, openpyxl, beautifulsoup4, sympy), node (Node.js 22 with npm, TypeScript, tsx), base (Ubuntu 24.04 with bash, Python 3, git, curl, jq, sqlite3) and browser (Chromium with Playwright for Python).
 Run shell commands with sandbox_exec, or a whole script with sandbox_run_code. Commands run as root in /work.
 A sandbox has no internet unless sandbox_create's internet names the websites it may reach: pypi.org, *.github.com (its subdomains) or * for every website. Change them on a running sandbox with sandbox_set_internet. Without them, pip install, npm install and downloads fail: use what its template has, or make a custom one with sandbox_create's image and packages (installed once, with internet, when the template is made).
+For an API that needs a key (OpenAI, Anthropic, GitHub...), never ask for the key or put it in a sandbox: the person keeps it with Meshly (the dashboard's Sandboxes page), and sandbox_create's secrets names it. The sandbox's programs then find a placeholder in that variable (OPENAI_API_KEY, say), and their HTTPS calls to the key's websites carry the real key. sandbox_secrets lists the keys the person keeps.
 To see a web page, start a browser sandbox and call sandbox_screenshot with its address: a website the sandbox may reach, a server running in the sandbox (http://localhost:8000) or an HTML file in it. It answers the picture. To click, type or read a page, run a Playwright for Python script in the browser sandbox with sandbox_run_code.
 To show the person a website or app that runs in a sandbox, start its server in the background with its output going to a file (for example: nohup python3 -m http.server 8000 > /tmp/web.log 2>&1 &), then call sandbox_preview with its port: it answers a link anyone can open in a browser while the sandbox runs.
 Move files from and to this computer with sandbox_upload and sandbox_download, or write and read text files with sandbox_write_file and sandbox_read_file.
@@ -156,6 +157,21 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "sandbox_secrets",
+    title: "List API keys",
+    description:
+      "Lists the API keys the person keeps for sandboxes, by name, with the websites each is for; never their values. Name them in sandbox_create's secrets. " +
+      "The person adds keys on the dashboard's Sandboxes page.",
+    properties: {},
+    required: [],
+    annotations: { readOnlyHint: true, openWorldHint: true },
+    async run(_a, s) {
+      const keys = await s.sdk().secrets.list();
+      if (!keys.length) return "The person keeps no API keys for sandboxes. They add them on the dashboard's Sandboxes page (Secrets).";
+      return keys.map((k) => `- ${k.name}: for ${k.hosts.join(", ")}`).join("\n");
+    },
+  },
+  {
     name: "sandbox_create",
     title: "Start a sandbox",
     description:
@@ -182,6 +198,12 @@ const TOOLS: Tool[] = [
           "Websites it may reach, by name: pypi.org (that name only), *.github.com (its subdomains, not github.com itself) or * (every website); at most 100, no IP addresses. " +
           "Default none: no internet. Only machines whose owner allows it give sandboxes the internet.",
       },
+      secrets: {
+        type: "array",
+        items: { type: "string" },
+        description:
+          "Names of API keys the person keeps (sandbox_secrets lists them), such as OPENAI_API_KEY. Its programs find a placeholder in each one's variable, and their HTTPS calls to the key's websites carry the real key; those websites are reachable without internet.",
+      },
     },
     required: [],
     annotations: { openWorldHint: true },
@@ -200,6 +222,7 @@ const TOOLS: Tool[] = [
           ...(str(a, "on_timeout") !== undefined ? { onTimeout: str(a, "on_timeout") as "end" | "pause" } : {}),
           metadata: { client: SERVER_NAME },
           ...(Array.isArray(a.internet) && a.internet.length ? { internet: { allow: a.internet as string[] } } : {}),
+          ...(Array.isArray(a.secrets) && a.secrets.length ? { secrets: a.secrets as string[] } : {}),
         },
         { wait: false, signal },
       );
@@ -207,7 +230,7 @@ const TOOLS: Tool[] = [
       s.boxes.set(sb.id, sb);
       const started = await waitFor(sb, CREATE_WAIT_MS, signal);
       if (!started) return `${describe(sb.data)}\nIt is still starting (a custom template's first start makes the template). Call sandbox_status with wait_seconds to wait for it.`;
-      return `${describe(sb.data)}\nFiles go in /work.${sb.data.internet ? "" : " It has no internet."} End it with sandbox_end when you are done.`;
+      return `${describe(sb.data)}\nFiles go in /work.${sb.data.internet || sb.data.secrets?.length ? "" : " It has no internet."} End it with sandbox_end when you are done.`;
     },
   },
   {
@@ -639,6 +662,8 @@ function describe(d: SandboxData): string {
   if (d.error) lines.push(`Why: ${d.error}`);
   if (d.previews?.length && d.state !== "ended" && d.state !== "failed")
     lines.push(`Shared ports: ${d.previews.map((p) => `${p.port} at ${p.url}`).join(", ")}.`);
+  if (d.secrets?.length && d.state !== "ended" && d.state !== "failed")
+    lines.push(`API keys: ${d.secrets.join(", ")} (each variable holds a placeholder; calls to the key's websites carry the key).`);
   if (d.internet && (d.state === "running" || d.state === "starting")) {
     lines.push(d.internet.allow.includes("*") ? "It may reach every website." : `It may reach these websites: ${d.internet.allow.join(", ")}.`);
     if (d.internet.blocked?.length) lines.push(`Names its filter turned away lately (not in its list, or with only private addresses): ${d.internet.blocked.join(", ")}.`);

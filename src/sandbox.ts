@@ -56,6 +56,20 @@ export interface SandboxData {
   internet?: { allow: string[]; blocked?: string[] };
   /** Its shared ports' links (preview(); decision 0062). */
   previews?: SandboxPreview[];
+  /** The names of the API keys it was made with (decision 0063). */
+  secrets?: string[];
+}
+
+/**
+ * One of your API keys (decision 0063), without its value: that is never
+ * shown again.
+ */
+export interface SandboxSecret {
+  name: string;
+  /** The websites it is for: api.openai.com, or *.example.com. */
+  hosts: string[];
+  created_at: string;
+  updated_at: string;
 }
 
 /**
@@ -108,6 +122,13 @@ export interface CreateSandboxRequest {
   metadata?: Record<string, string>;
   /** The websites it may reach. Default none: no internet. */
   internet?: SandboxInternet;
+  /**
+   * Names of your API keys (sandboxes.secrets.set()) its programs may use
+   * (decision 0063). Each one's variable holds a placeholder, never the key;
+   * its machine puts the key in its HTTPS calls to the key's websites, which
+   * it may reach even when they aren't on its internet list.
+   */
+  secrets?: string[];
 }
 
 export interface SandboxesOptions {
@@ -321,6 +342,8 @@ export class Sandboxes {
   readonly #retries: number;
   readonly #maxDelay: number;
   readonly #timeout: number;
+  /** Your API keys, which sandboxes use without holding them (decision 0063). */
+  readonly secrets: SandboxSecrets;
 
   constructor(options: SandboxesOptions) {
     if (!options.baseUrl) throw new Error("Sandboxes needs baseUrl");
@@ -331,6 +354,7 @@ export class Sandboxes {
     this.#retries = Math.max(0, options.retries ?? 2);
     this.#maxDelay = Math.max(0, options.maxRetryDelayMs ?? 5000);
     this.#timeout = Math.max(1, options.timeoutMs ?? 30_000);
+    this.secrets = new SandboxSecrets(this);
   }
 
   /**
@@ -350,6 +374,7 @@ export class Sandboxes {
     if (request.onTimeout !== undefined) body.on_timeout = request.onTimeout;
     if (request.metadata !== undefined) body.metadata = request.metadata;
     if (request.internet !== undefined) body.internet = { allow: request.internet.allow };
+    if (request.secrets !== undefined) body.secrets = request.secrets;
     const res = await this.call({
       method: "POST",
       path: "/sandboxes",
@@ -439,6 +464,48 @@ export class Sandboxes {
   #backoff(attempt: number): number {
     const base = Math.min(this.#maxDelay, 250 * 2 ** attempt);
     return base / 2 + Math.random() * (base / 2);
+  }
+}
+
+/**
+ * Your API keys (decision 0063). A key is kept encrypted with the websites it
+ * is for; a sandbox made with secrets: [name] sees a placeholder in that
+ * variable, and its machine adds the key to its HTTPS calls to those
+ * websites. Keep keys out of prompts: set them from your own code.
+ */
+export class SandboxSecrets {
+  readonly #api: Sandboxes;
+
+  constructor(api: Sandboxes) {
+    this.#api = api;
+  }
+
+  /**
+   * Adds a key, or changes one: a new key needs value and hosts; a key you
+   * keep takes either or both. Running sandboxes with it use a new value
+   * within seconds.
+   */
+  async set(name: string, options: { value?: string; hosts?: string[] }): Promise<SandboxSecret> {
+    const json: Record<string, unknown> = {};
+    if (options.value !== undefined) json.value = options.value;
+    if (options.hosts !== undefined) json.hosts = options.hosts;
+    const res = await this.#api.call({ method: "PUT", path: `/secrets/${enc(name)}`, json, retry: "always" });
+    return (await res.json()) as SandboxSecret;
+  }
+
+  /** Your keys' names and websites, by name. */
+  async list(): Promise<SandboxSecret[]> {
+    const res = await this.#api.call({ method: "GET", path: "/secrets", retry: "always" });
+    return ((await res.json()) as { secrets: SandboxSecret[] }).secrets;
+  }
+
+  /** Deletes a key: sandboxes with it no longer get it added. Deleting one you don't keep is fine. */
+  async delete(name: string): Promise<void> {
+    try {
+      await this.#api.call({ method: "DELETE", path: `/secrets/${enc(name)}`, retry: "always" });
+    } catch (error) {
+      if (!(error instanceof SandboxError) || error.code !== "not_found") throw error;
+    }
   }
 }
 

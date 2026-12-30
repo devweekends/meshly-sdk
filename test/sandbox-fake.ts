@@ -11,6 +11,8 @@ type Files = Map<string, { bytes: Buffer; mode: string }>;
 export interface Fake {
   url: string;
   boxes: Map<string, { data: SandboxData; polls: number; files: Files }>;
+  /** The API keys kept: name to value and websites. */
+  secrets: Map<string, { value: string; hosts: string[] }>;
   creates: { body: Record<string, unknown>; idem: string | undefined }[];
   execs: Record<string, unknown>[];
   /** The bodies terminal addresses were asked for with. */
@@ -36,7 +38,7 @@ function json(res: ServerResponse, status: number, v: unknown) {
 }
 
 export async function startFake(): Promise<Fake> {
-  const fake: Fake = { url: "", boxes: new Map(), creates: [], execs: [], terminals: [], failNext: [], close: async () => {} };
+  const fake: Fake = { url: "", boxes: new Map(), secrets: new Map(), creates: [], execs: [], terminals: [], failNext: [], close: async () => {} };
   const byIdem = new Map<string, string>();
   let n = 0;
   const server = createServer(async (req, res) => {
@@ -53,6 +55,25 @@ export async function startFake(): Promise<Fake> {
     const box = m ? fake.boxes.get(m[1] ?? "") : undefined;
     if (m && !box) return json(res, 404, { error: "no such sandbox", code: "not_found" });
     const live = () => box && ["running", "starting", "pausing", "paused"].includes(box.data.state);
+    const sm = p.match(/^\/secrets(?:\/([^/]+))?$/);
+    if (sm) {
+      const view = (name: string) => ({ name, hosts: fake.secrets.get(name)?.hosts ?? [], created_at: "2026-12-30T00:00:00Z", updated_at: "2026-12-30T00:00:00Z" });
+      const name = decodeURIComponent(sm[1] ?? "");
+      if (req.method === "GET" && !name) return json(res, 200, { secrets: [...fake.secrets.keys()].sort().map(view) });
+      if (req.method === "DELETE" && name) {
+        if (!fake.secrets.delete(name)) return json(res, 404, { error: "you keep no key named " + name, code: "not_found" });
+        return json(res, 200, { deleted: name });
+      }
+      if (req.method === "PUT" && name) {
+        const b = JSON.parse((await body(req)).toString()) as { value?: string; hosts?: string[] };
+        const had = fake.secrets.get(name);
+        if (!had && (b.value === undefined || b.hosts === undefined))
+          return json(res, 400, { error: "a new key needs its value and its websites", code: "invalid_request" });
+        if (b.hosts?.includes("*")) return json(res, 400, { error: "a key is for named websites, not *", code: "invalid_request" });
+        fake.secrets.set(name, { value: b.value ?? had?.value ?? "", hosts: b.hosts ?? had?.hosts ?? [] });
+        return json(res, had ? 200 : 201, view(name));
+      }
+    }
     if (req.method === "POST" && p === "/sandboxes") {
       const b = JSON.parse((await body(req)).toString()) as Record<string, unknown>;
       const idem = req.headers["idempotency-key"] as string | undefined;
@@ -61,6 +82,9 @@ export async function startFake(): Promise<Fake> {
       if (b.template === "rust") return json(res, 400, { error: "template is base, python, node or browser", code: "invalid_request", field: "template" });
       const allow = (b.internet as { allow?: string[] } | undefined)?.allow ?? [];
       if (allow.some((a) => a.includes(" "))) return json(res, 400, { error: "internet.allow: not a website's name", code: "invalid_request", field: "internet" });
+      const secrets = (b.secrets as string[] | undefined) ?? [];
+      const missing = secrets.find((s) => !fake.secrets.has(s));
+      if (missing) return json(res, 400, { error: "you keep no key named " + missing, code: "invalid_request", field: "secrets" });
       const browser = b.template === "browser";
       const id = `sbx_${String(++n).padStart(20, "0")}`;
       const data: SandboxData = {
@@ -68,6 +92,7 @@ export async function startFake(): Promise<Fake> {
         progress: { step: "queued", percent: 0 }, memory_mb: Number(b.memory_mb ?? (browser ? 2048 : 512)), cpus: Number(b.cpus ?? (browser ? 2 : 1)),
         timeout_seconds: Number(b.timeout_seconds ?? 300), on_timeout: b.on_timeout === "pause" ? "pause" : "end", created_at: new Date().toISOString(),
         ...(allow.length ? { internet: { allow } } : {}),
+        ...(secrets.length ? { secrets: [...new Set(secrets)] } : {}),
       };
       // broken fails to start; slow never does.
       fake.boxes.set(id, { data, polls: b.template === "broken" ? -1 : b.template === "slow" ? -2 : 0, files: new Map() });

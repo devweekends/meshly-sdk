@@ -30,6 +30,7 @@ from ._sandboxes import (
     Sandboxes,
     SandboxFiles,
     SandboxTerminal,
+    Secret,
     Template,
 )
 
@@ -136,6 +137,18 @@ class AsyncSandboxes:
 
     async def templates(self) -> List[Template]:
         return await self._run(self.sync.templates)
+
+    async def set_secret(self, name: str, value: Optional[str] = None, *, hosts: Optional[Iterable[str]] = None) -> Secret:
+        """Keeps an API key for sandboxes, or changes one, as Sandboxes.set_secret does."""
+        return await self._run(self.sync.set_secret, name, value, hosts=None if hosts is None else list(hosts))
+
+    async def secrets(self) -> List[Secret]:
+        """Your API keys' names and websites, by name."""
+        return await self._run(self.sync.secrets)
+
+    async def delete_secret(self, name: str) -> None:
+        """Deletes an API key; deleting one you don't keep is fine."""
+        await self._run(self.sync.delete_secret, name)
 
 
 class _Creating:
@@ -252,6 +265,10 @@ class AsyncSandbox:
     @property
     def previews(self) -> List[Preview]:
         return self.sync.previews
+
+    @property
+    def secrets(self) -> List[str]:
+        return self.sync.secrets
 
     @property
     def metadata(self) -> Dict[str, str]:
