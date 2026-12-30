@@ -19,7 +19,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 KEY = "sbk_test"
 
@@ -65,6 +65,9 @@ class Fake:
         self.boxes: Dict[str, Dict[str, Any]] = {}
         # The API keys kept: name to {"value", "hosts"}.
         self.secrets: Dict[str, Dict[str, Any]] = {}
+        # Your templates (decision 0065), by name: {"view", "polls"}. Each
+        # version builds after two looks; a Dockerfile with "fail" in it fails.
+        self.templates: Dict[str, Dict[str, Any]] = {}
         self.creates: List[Dict[str, Any]] = []
         self.execs: List[Dict[str, Any]] = []
         # The bodies terminal addresses were asked for with.
@@ -122,6 +125,9 @@ class Fake:
         sm = re.match(r"^/secrets(?:/([^/]+))?$", p)
         if sm:
             return self._secret(h, sm.group(1) or "", json.loads(raw) if raw else {})
+        tm = re.match(r"^/templates/([^/]+)$", p)
+        if tm:
+            return self._template(h, unquote(tm.group(1)), json.loads(raw) if raw else {})
         if h.command == "POST" and p == "/sandboxes":
             return self._create(h, json.loads(raw or b"{}"))
         if h.command == "GET" and p == "/sandboxes":
@@ -129,7 +135,9 @@ class Fake:
             shown = [b["data"] for b in self.boxes.values() if q.get("all") == "1" or b["data"]["state"] in live]
             return _json(h, 200, {"sandboxes": shown})
         if h.command == "GET" and p == "/templates":
-            return _json(h, 200, {"templates": TEMPLATES})
+            short = ("dockerfile", "files", "start", "ready", "log", "versions")
+            yours = [{k: v for k, v in t["view"].items() if k not in short} for t in self.templates.values()]
+            return _json(h, 200, {"templates": [{**t, "kind": "built-in"} for t in TEMPLATES] + yours})
         if box is None or m is None:
             return _json(h, 404, {"error": "no such path", "code": "not_found"})
         rest = m.group(2) or ""
@@ -197,6 +205,12 @@ class Fake:
             return _json(h, 200, self.boxes[self._by_idem[idem]]["data"])
         if b.get("template") == "rust":
             return _json(h, 400, {"error": "template is base, python, node or browser", "code": "invalid_request", "field": "template"})
+        own, _, pin = str(b.get("template") or "").partition(":")
+        yours = (self.templates.get(own) or {}).get("view")
+        if yours is not None:
+            built = any(v["version"] == int(pin) and v["state"] == "ready" for v in yours["versions"]) if pin else yours["version"] > 0
+            if not built:
+                return _json(h, 409, {"error": f"your template {b['template']} isn't built", "code": "not_ready"})
         secrets = b.get("secrets") or []
         missing = next((s for s in secrets if s not in self.secrets), None)
         if missing:
@@ -209,8 +223,8 @@ class Fake:
         browser = b.get("template") == "browser"
         data: Dict[str, Any] = {
             "id": sid,
-            "template": b.get("template", "base"),
-            "image": "docker.io/library/python:3.12-slim",
+            "template": f"{own}:{pin or yours['version']}" if yours is not None else b.get("template", "base"),
+            "image": yours["image"] if yours is not None else "docker.io/library/python:3.12-slim",
             "state": "starting",
             "progress": {"step": "queued", "percent": 0},
             "memory_mb": b.get("memory_mb", 2048 if browser else 512),
@@ -232,6 +246,47 @@ class Fake:
         if idem:
             self._by_idem[idem] = sid
         return _json(h, 201, data)
+
+    def _template(self, h: BaseHTTPRequestHandler, name: str, b: Dict[str, Any]) -> None:
+        had = self.templates.get(name)
+        if h.command == "PUT":
+            from_ = re.search(r"(?im)^FROM\s+(\S+)", b.get("dockerfile") or "")
+            if from_ is None:
+                return _json(h, 400, {"error": "dockerfile: it has no FROM line", "code": "invalid_request", "field": "dockerfile"})
+            if had is not None and had["view"]["latest"]["state"] == "building":
+                v = had["view"]["latest"]["version"]
+                return _json(h, 409, {"error": f"the template {name} is building its version {v}", "code": "conflict"})
+            before = had["view"] if had is not None else {}
+            latest = {"version": before.get("latest", {}).get("version", 0) + 1, "state": "building", "progress": {"step": "queued", "percent": 0}, "created_at": _now()}
+            view = {
+                "name": name, "kind": "yours", "description": b.get("description", ""), "image": from_.group(1),
+                "memory_mb": b.get("memory_mb", 512), "cpus": b.get("cpus", 1),
+                "state": "ready" if before.get("version") else "building", "version": before.get("version", 0), "latest": latest,
+                "dockerfile": b["dockerfile"], "files": b.get("files") or {}, "start": b.get("start", ""), "ready": b.get("ready", ""),
+                "versions": [latest] + before.get("versions", []), "created_at": before.get("created_at", _now()), "updated_at": _now(),
+            }
+            self.templates[name] = {"view": view, "polls": 0}
+            return _json(h, 202, view)
+        if had is None:
+            return _json(h, 404, {"error": f"you keep no template named {name}", "code": "not_found"})
+        if h.command == "DELETE":
+            del self.templates[name]
+            return _empty(h, 204)
+        v = had["view"]
+        if v["latest"]["state"] == "building":
+            had["polls"] += 1
+            if had["polls"] >= 2:
+                v["latest"].pop("progress", None)
+                if "fail" in v["dockerfile"]:
+                    v["latest"].update(state="failed", error="its build failed: RUN exited with 1")
+                    v["log"] = "STEP 2/2: RUN fail\n/bin/sh: fail: not found\n"
+                    if not v["version"]:
+                        v["state"] = "failed"
+                else:
+                    v["latest"].update(state="ready", built_at=_now())
+                    v["log"] = "STEP 1/1: FROM " + v["image"] + "\n"
+                    v.update(version=v["latest"]["version"], state="ready")
+        return _json(h, 200, v)
 
     def _secret(self, h: BaseHTTPRequestHandler, name: str, b: Dict[str, Any]) -> None:
         def view(n: str) -> Dict[str, Any]:

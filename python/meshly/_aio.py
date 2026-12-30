@@ -136,7 +136,50 @@ class AsyncSandboxes:
         return [AsyncSandbox(self, s) for s in await self._run(self.sync.list, include_ended=include_ended)]
 
     async def templates(self) -> List[Template]:
+        """The built-in templates, then yours (kind "yours")."""
         return await self._run(self.sync.templates)
+
+    async def build_template(
+        self,
+        name: str,
+        dockerfile: str,
+        *,
+        files: Optional[Mapping[str, str]] = None,
+        description: Optional[str] = None,
+        memory_mb: Optional[int] = None,
+        cpus: Optional[int] = None,
+        start: Optional[str] = None,
+        ready: Optional[str] = None,
+        wait: bool = True,
+        timeout: float = 2700.0,
+        interval: float = 2.0,
+        on_progress: Optional[Callable[[Template], Any]] = None,
+    ) -> Template:
+        """Makes a new version of one of your templates from a Dockerfile, as Sandboxes.build_template does."""
+        loop = asyncio.get_running_loop()
+        return await self._run(
+            self.sync.build_template,
+            name,
+            dockerfile,
+            files=None if files is None else dict(files),
+            description=description,
+            memory_mb=memory_mb,
+            cpus=cpus,
+            start=start,
+            ready=ready,
+            wait=wait,
+            timeout=timeout,
+            interval=interval,
+            on_progress=_on_loop(loop, on_progress),
+        )
+
+    async def template(self, name: str) -> Template:
+        """One of your templates, with its Dockerfile, its newest build's output and its versions."""
+        return await self._run(self.sync.template, name)
+
+    async def delete_template(self, name: str) -> None:
+        """Deletes one of your templates; deleting one you don't keep is fine."""
+        await self._run(self.sync.delete_template, name)
 
     async def set_secret(self, name: str, value: Optional[str] = None, *, hosts: Optional[Iterable[str]] = None) -> Secret:
         """Keeps an API key for sandboxes, or changes one, as Sandboxes.set_secret does."""

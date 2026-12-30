@@ -114,7 +114,7 @@ describe("the sandbox MCP server", () => {
     const c = connect(api);
     const tools = (await c.call("tools/list")).result.tools as { name: string; description: string; inputSchema: any; annotations: any }[];
     assert.deepEqual(tools.map((t) => t.name), [
-      "sandbox_templates", "sandbox_secrets", "sandbox_create", "sandbox_status", "sandbox_list", "sandbox_exec", "sandbox_run_code",
+      "sandbox_templates", "sandbox_build_template", "sandbox_secrets", "sandbox_create", "sandbox_status", "sandbox_list", "sandbox_exec", "sandbox_run_code",
       "sandbox_screenshot", "sandbox_write_file", "sandbox_read_file", "sandbox_list_files", "sandbox_upload", "sandbox_download",
       "sandbox_set_timeout", "sandbox_set_internet", "sandbox_preview", "sandbox_close_preview", "sandbox_pause", "sandbox_resume", "sandbox_end",
     ]);
@@ -315,7 +315,8 @@ describe("the sandbox MCP server", () => {
     const cases: [string, Record<string, unknown>, RegExp][] = [
       ["sandbox_exec", { command: "ls" }, /sandbox_id is needed/],
       ["sandbox_exec", { sandbox_id: "sbx_1", command: 5 }, /command must be a string/],
-      ["sandbox_create", { template: "rust" }, /template must be one of python, node, base/],
+      ["sandbox_create", { template: "rust" }, /template is base, python, node or browser \(invalid_request, template\)/],
+      ["sandbox_build_template", { name: "web" }, /dockerfile is needed/],
       ["sandbox_create", { memory_mb: 300 }, /memory_mb must be one of 512, 1024, 2048, 4096/],
       ["sandbox_create", { timeout_seconds: 5 }, /at least 10/],
       ["sandbox_create", { template: "python", image: "golang:1.24" }, /template or image, not both/],
@@ -423,6 +424,36 @@ describe("the sandbox MCP server", () => {
     assert.match(made.text, /Outgoing address: 203\.0\.113\.7/);
     assert.equal(fake.creates.at(-1)?.body.fixed_address, true);
     await c.close();
+  });
+
+  it("builds a template from a Dockerfile, says why a build failed, and starts sandboxes from it", async () => {
+    const c = connect(api);
+    const dockerfile = "FROM docker.io/library/node:22-slim\nCOPY server.js /srv/\n";
+    const built = await c.tool("sandbox_build_template", { name: "web", dockerfile, files: { "server.js": "// hi\n" }, start: "node /srv/server.js", wait_seconds: 30 });
+    assert.equal(built.isError, false, built.text);
+    assert.match(built.text, /version 1 is built\. Start sandboxes from it with sandbox_create's template web/);
+    assert.deepEqual(fake.templates.get("web")?.view.files, { "server.js": "// hi\n" });
+    assert.match((await c.tool("sandbox_templates")).text, /- web \(the person's, ready, version 1\): from a Dockerfile \(FROM docker\.io\/library\/node:22-slim; 512 MB/);
+    const made = await c.tool("sandbox_create", { template: "web" });
+    assert.match(made.text, /is running/);
+    assert.equal(fake.creates.at(-1)?.body.template, "web");
+
+    const failed = await c.tool("sandbox_build_template", { name: "web", dockerfile: dockerfile + "RUN fail\n", wait_seconds: 30 });
+    assert.match(failed.text, /version 2 failed to build: its build failed: RUN exited with 1\. Fix the Dockerfile/);
+    assert.match(failed.text, /Sandboxes start from its version 1/);
+    assert.match(failed.text, /--- the end of its build's output ---\nSTEP 2\/2: RUN fail/);
+    const pinned = await c.tool("sandbox_create", { template: "web:2" });
+    assert.equal(pinned.isError, true);
+    assert.match(pinned.text, /isn't built \(not_ready\)$/);
+
+    const waiting = await c.tool("sandbox_build_template", { name: "web", dockerfile, wait_seconds: 0 });
+    assert.match(waiting.text, /version 3 is still building \(queued, 0%\)\. Call sandbox_templates with name web/);
+    const again = await c.tool("sandbox_build_template", { name: "web", dockerfile, wait_seconds: 0 });
+    assert.equal(again.isError, true);
+    assert.match(again.text, /Wait for that build with sandbox_templates's name/);
+    assert.match((await c.tool("sandbox_templates", { name: "web", wait_seconds: 30 })).text, /version 3 is built/);
+    await c.close();
+    await api.deleteTemplate("web");
   });
 
   it("says to set the key when it has none", async () => {

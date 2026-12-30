@@ -19,7 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 VERSION = "0.1.0"
@@ -180,8 +180,39 @@ class Secret:
 
 
 @dataclass(frozen=True)
+class TemplateVersion:
+    """One build of one of your templates (decision 0065)."""
+
+    version: int
+    #: building, then ready or failed.
+    state: str
+    #: Why it failed.
+    error: Optional[str] = None
+    #: While it builds: its step (queued, image, boot, setup, snapshot) and how far.
+    step: Optional[str] = None
+    percent: Optional[int] = None
+    created_at: str = ""
+    built_at: Optional[str] = None
+
+    @staticmethod
+    def _of(d: Mapping[str, Any]) -> "TemplateVersion":
+        progress = d.get("progress") or {}
+        return TemplateVersion(
+            version=int(d.get("version") or 0),
+            state=str(d.get("state", "")),
+            error=d.get("error") or None,
+            step=progress.get("step"),
+            percent=int(progress["percent"]) if progress.get("percent") is not None else None,
+            created_at=str(d.get("created_at", "")),
+            built_at=d.get("built_at") or None,
+        )
+
+
+@dataclass(frozen=True)
 class Template:
-    """A built-in template, with the size its sandboxes get unless they ask for another."""
+    """A template, with the size its sandboxes get unless they ask for
+    another: a built-in one (kind "built-in"), or one of yours made from a
+    Dockerfile (kind "yours", decision 0065), which has a state and versions."""
 
     name: str
     description: str
@@ -191,6 +222,23 @@ class Template:
     packages: Tuple[str, ...] = ()
     #: The least memory it runs with (browser: 1024).
     min_memory_mb: Optional[int] = None
+    kind: str = "built-in"
+    #: Yours: ready when a version is (version), else its newest version's state.
+    state: str = "ready"
+    #: Yours: the version sandboxes get, the newest that built (0: none yet).
+    version: int = 0
+    #: Yours: the newest version, which may be building or have failed while an older one is in use.
+    latest: Optional[TemplateVersion] = None
+    #: Yours, from template() only: what its newest version was made from,
+    #: its build's output and all its versions.
+    dockerfile: Optional[str] = None
+    files: Optional[Dict[str, str]] = field(default=None, hash=False, compare=False)
+    start: Optional[str] = None
+    ready: Optional[str] = None
+    log: Optional[str] = None
+    versions: Tuple[TemplateVersion, ...] = ()
+    created_at: str = ""
+    updated_at: str = ""
 
     @classmethod
     def _of(cls, d: Mapping[str, Any]) -> "Template":
@@ -202,7 +250,32 @@ class Template:
             cpus=int(d.get("cpus") or 0),
             packages=tuple(str(p) for p in d.get("packages") or ()),
             min_memory_mb=int(d["min_memory_mb"]) if d.get("min_memory_mb") is not None else None,
+            kind=str(d.get("kind") or "built-in"),
+            state=str(d.get("state") or "ready"),
+            version=int(d.get("version") or 0),
+            latest=TemplateVersion._of(d["latest"]) if d.get("latest") else None,
+            dockerfile=d.get("dockerfile"),
+            files=dict(d["files"]) if d.get("files") is not None else None,
+            start=d.get("start") or None,
+            ready=d.get("ready") or None,
+            log=d.get("log"),
+            versions=tuple(TemplateVersion._of(v) for v in d.get("versions") or ()),
+            created_at=str(d.get("created_at", "")),
+            updated_at=str(d.get("updated_at", "")),
         )
+
+
+class TemplateBuildError(SandboxError):
+    """A template's build that failed (code "failed"): template is the
+    template as it then is (the version before, if any, stays in use) and
+    log the end of the build's output."""
+
+    def __init__(self, template: Template) -> None:
+        latest = template.latest
+        why = (latest.error if latest else None) or "no reason given"
+        super().__init__(f"The template {template.name}'s version {latest.version if latest else 0} failed to build: {why}", 0, "failed")
+        self.template = template
+        self.log = template.log or ""
 
 
 def _q(s: str) -> str:
@@ -416,8 +489,74 @@ class Sandboxes:
         return [Sandbox(self, d) for d in _read_json(res).get("sandboxes", [])]
 
     def templates(self) -> List[Template]:
+        """The built-in templates, then yours (kind "yours")."""
         res = self._call("GET", "/templates", retry="always")
         return [Template._of(t) for t in _read_json(res).get("templates", [])]
+
+    def build_template(
+        self,
+        name: str,
+        dockerfile: str,
+        *,
+        files: Optional[Mapping[str, str]] = None,
+        description: Optional[str] = None,
+        memory_mb: Optional[int] = None,
+        cpus: Optional[int] = None,
+        start: Optional[str] = None,
+        ready: Optional[str] = None,
+        wait: bool = True,
+        timeout: float = 2700.0,
+        interval: float = 2.0,
+        on_progress: Optional[Callable[[Template], Any]] = None,
+    ) -> Template:
+        """Makes a new version of one of your templates from a Dockerfile
+        (decision 0065) and, unless wait is False, waits until it is built.
+        Sandboxes then start from it with create(name), or create("name:3")
+        for one version. files are text files beside the Dockerfile, by path,
+        for its COPY and ADD lines. start is a program started (in /work)
+        before its snapshot, so its sandboxes start with it running; ready a
+        command tried each second until it succeeds, before the snapshot.
+        Raises TemplateBuildError when the build fails, with the end of its
+        output; the version before, if any, stays in use."""
+        body: Dict[str, Any] = {"dockerfile": dockerfile}
+        if files is not None:
+            body["files"] = dict(files)
+        for key, value in (("description", description), ("memory_mb", memory_mb), ("cpus", cpus), ("start", start), ("ready", ready)):
+            if value is not None:
+                body[key] = value
+        # Never tried again: each call makes a new version.
+        t = Template._of(_read_json(self._call("PUT", f"/templates/{_q(name)}", body=body, retry="never")))
+        if not wait:
+            return t
+        version = t.latest.version if t.latest else 0
+        deadline = time.monotonic() + timeout
+        while True:
+            latest = t.latest
+            if latest is None or latest.version != version:
+                raise SandboxError(f"The template {name} has a newer version than {version}: it was built again or deleted", 0, "conflict")
+            if latest.state == "ready":
+                return t
+            if latest.state == "failed":
+                raise TemplateBuildError(t if t.log is not None else self.template(name))
+            if on_progress is not None:
+                on_progress(t)
+            if time.monotonic() + interval > deadline:
+                raise SandboxError(f"The template {name}'s version {version} did not finish building in time", 0, "timeout")
+            time.sleep(interval)
+            t = self.template(name)
+
+    def template(self, name: str) -> Template:
+        """One of your templates, with its Dockerfile, its newest build's output and its versions."""
+        return Template._of(_read_json(self._call("GET", f"/templates/{_q(name)}", retry="always")))
+
+    def delete_template(self, name: str) -> None:
+        """Deletes one of your templates, all its versions; sandboxes from it
+        keep running. Deleting one you don't keep is fine."""
+        try:
+            _read(self._call("DELETE", f"/templates/{_q(name)}", retry="always"))
+        except SandboxError as e:
+            if e.code != "not_found":
+                raise
 
     def set_secret(self, name: str, value: Optional[str] = None, *, hosts: Optional[Iterable[str]] = None) -> Secret:
         """Keeps an API key for sandboxes (decision 0063), or changes one: a
@@ -539,6 +678,7 @@ class Sandbox:
 
     @property
     def template(self) -> str:
+        """The built-in template's name, one of yours as "name:version", or "custom"."""
         return str(self.data.get("template", ""))
 
     @property

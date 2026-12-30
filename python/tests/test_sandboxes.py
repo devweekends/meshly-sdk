@@ -3,7 +3,7 @@ import socket
 import unittest
 from unittest import mock
 
-from meshly import Sandbox, SandboxError, Sandboxes
+from meshly import Sandbox, SandboxError, Sandboxes, TemplateBuildError
 
 from .fake_api import KEY, Fake
 
@@ -325,6 +325,48 @@ class SandboxesTest(unittest.TestCase):
         sb = self.api.create("python", fixed_address=True)
         self.assertIs(self.fake.creates[-1]["body"]["fixed_address"], True)
         self.assertEqual(sb.outgoing_address, "203.0.113.7")
+
+    def test_builds_a_template_from_a_dockerfile_and_starts_sandboxes_from_it(self) -> None:
+        dockerfile = "FROM docker.io/library/python:3.12-slim\nCOPY app.py /srv/app.py\n"
+        seen = []
+        t = self.api.build_template(
+            "my-app", dockerfile, files={"app.py": "print(1)\n"}, memory_mb=1024, start="python /srv/app.py", ready="true",
+            interval=0.05, on_progress=lambda v: seen.append(v.latest.state if v.latest else ""),
+        )
+        self.assertEqual((t.kind, t.state, t.version, t.image, t.memory_mb), ("yours", "ready", 1, "docker.io/library/python:3.12-slim", 1024))
+        self.assertIn("building", seen)
+        self.assertEqual(self.fake.templates["my-app"]["view"]["files"], {"app.py": "print(1)\n"})
+        listed = next(x for x in self.api.templates() if x.name == "my-app")
+        self.assertEqual((listed.kind, listed.dockerfile), ("yours", None))
+        full = self.api.template("my-app")
+        self.assertEqual((full.dockerfile, full.start, [v.version for v in full.versions]), (dockerfile, "python /srv/app.py", [1]))
+        with self.api.create("my-app") as sb:
+            self.assertEqual((sb.template, sb.data["image"]), ("my-app:1", "docker.io/library/python:3.12-slim"))
+
+        with self.assertRaises(TemplateBuildError) as failed:
+            self.api.build_template("my-app", dockerfile + "RUN fail\n", interval=0.05)
+        self.assertEqual(failed.exception.code, "failed")
+        self.assertRegex(str(failed.exception), "version 2 failed to build: its build failed")
+        self.assertIn("fail: not found", failed.exception.log)
+        self.assertEqual((failed.exception.template.version, failed.exception.template.state), (1, "ready"))
+        with self.assertRaises(SandboxError) as pinned:
+            self.api.create("my-app:2")
+        self.assertEqual(pinned.exception.code, "not_ready")
+
+        building = self.api.build_template("my-app", dockerfile, wait=False)
+        self.assertEqual((building.latest.state, building.latest.step) if building.latest else None, ("building", "queued"))
+        with self.assertRaises(SandboxError) as twice:
+            self.api.build_template("my-app", dockerfile)
+        self.assertEqual(twice.exception.code, "conflict")
+        with self.assertRaises(SandboxError) as bad:
+            self.api.build_template("other", "RUN true")
+        self.assertEqual((bad.exception.code, bad.exception.field), ("invalid_request", "dockerfile"))
+
+        self.api.delete_template("my-app")
+        self.api.delete_template("my-app")
+        with self.assertRaises(SandboxError) as gone:
+            self.api.template("my-app")
+        self.assertEqual(gone.exception.code, "not_found")
 
     def test_lists_gets_and_tells_the_templates(self) -> None:
         a, b = self.api.create(), self.api.create()

@@ -23,6 +23,8 @@ from ._sandboxes import (
     SandboxTerminal,
     Secret,
     Template,
+    TemplateBuildError,
+    TemplateVersion,
 )
 
 __version__ = VERSION
@@ -42,5 +44,7 @@ __all__ = [
     "Secret",
     "SandboxTerminal",
     "Template",
+    "TemplateBuildError",
+    "TemplateVersion",
     "__version__",
 ]

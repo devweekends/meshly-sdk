@@ -3,8 +3,12 @@
 // dashboard's Sandboxes page; their code starts sandboxes with it, runs
 // commands, moves files in and out, and ends them.
 
-/** A built-in template's name, or any image for a custom one. */
-export type SandboxTemplateName = "base" | "python" | "node" | "browser";
+/**
+ * A built-in template's name, or one of yours from a Dockerfile
+ * (buildTemplate, decision 0065): "my-app" for its newest ready version,
+ * "my-app:3" for that one.
+ */
+export type SandboxTemplateName = "base" | "python" | "node" | "browser" | (string & {});
 
 /** pausing and paused: pause() was called (decision 0061); resume() carries on. */
 export type SandboxState = "starting" | "running" | "pausing" | "paused" | "ended" | "failed";
@@ -25,7 +29,7 @@ export interface SandboxInternet {
 /** A sandbox as the API shows it. */
 export interface SandboxData {
   id: string;
-  /** The built-in template's name, or "custom". */
+  /** The built-in template's name, one of yours as "name:version" (decision 0065), or "custom". */
   template: string;
   image: string;
   state: SandboxState;
@@ -99,10 +103,81 @@ export interface SandboxTemplate {
   cpus: number;
   /** The least memory it runs with (browser: 1024). */
   min_memory_mb?: number;
+  /** In the list of all (templates()): "built-in". */
+  kind?: "built-in";
+}
+
+/** One build of one of your templates (decision 0065). */
+export interface TemplateVersion {
+  version: number;
+  /** building, then ready or failed. */
+  state: "building" | "ready" | "failed";
+  /** Why it failed. */
+  error?: string;
+  /** While it builds: its step, as a sandbox's start says it. */
+  progress?: { step: string; percent?: number; detail?: string };
+  created_at: string;
+  built_at?: string;
+}
+
+/** One of your templates, made from a Dockerfile (decision 0065). */
+export interface YourTemplate {
+  name: string;
+  kind: "yours";
+  description: string;
+  /** Its Dockerfile's last stage's base image. */
+  image: string;
+  memory_mb: number;
+  cpus: number;
+  /** Never set: its sandboxes may be any size. (Here so the list of all templates reads alike.) */
+  min_memory_mb?: undefined;
+  /** ready when a version is (version), else its newest version's state. */
+  state: "building" | "ready" | "failed";
+  /** The version sandboxes get: the newest ready one (0: none yet). */
+  version: number;
+  /** The newest version, which may be building or have failed while an older one is in use. */
+  latest: TemplateVersion;
+  /** Only from getTemplate(): what its newest version was made from, its build's output and all its versions. */
+  dockerfile?: string;
+  files?: Record<string, string>;
+  start?: string;
+  ready?: string;
+  log?: string;
+  versions?: TemplateVersion[];
+  created_at: string;
+  updated_at: string;
+}
+
+/** A template's new version (buildTemplate). */
+export interface BuildTemplateRequest {
+  /** A Dockerfile: each FROM an image pinned by tag or digest. RUN lines have the internet. */
+  dockerfile: string;
+  /** Text files beside it, by path (app/main.py), for its COPY and ADD lines. At most 100, 1 MB in all. */
+  files?: Record<string, string>;
+  description?: string;
+  /** Its sandboxes' size unless they ask for another: 512 (default), 1024, 2048 or 4096; 1 (default) or 2 CPUs. */
+  memoryMb?: number;
+  cpus?: number;
+  /** A program started (in /work) before its snapshot, so its sandboxes start with it running: a server, for example. */
+  start?: string;
+  /** A command tried each second until it succeeds (up to 2 minutes) before the snapshot: curl -sf localhost:8000. */
+  ready?: string;
+}
+
+/** A template's build that failed: its error and the end of its output. */
+export class TemplateBuildError extends Error {
+  readonly template: YourTemplate;
+  readonly log: string;
+  constructor(template: YourTemplate) {
+    super(`The template ${template.name}'s version ${template.latest.version} failed to build: ${template.latest.error ?? "no reason given"}`);
+    this.name = "TemplateBuildError";
+    this.template = template;
+    this.log = template.log ?? "";
+  }
 }
 
 export interface CreateSandboxRequest {
-  /** A built-in template (default base); for a custom one, leave it out and give image. */
+  /** A built-in template (default base), or one of yours ("my-app", "my-app:3"); for a custom image, leave it out and give image. */
   template?: SandboxTemplateName;
   /** A custom template: any image with a tag or digest, for example docker.io/library/golang:1.24. */
   image?: string;
@@ -418,9 +493,62 @@ export class Sandboxes {
     return ((await res.json()) as { sandboxes: SandboxData[] }).sandboxes;
   }
 
-  async templates(): Promise<SandboxTemplate[]> {
+  /** The built-in templates, then yours (kind "yours"). */
+  async templates(): Promise<(SandboxTemplate | YourTemplate)[]> {
     const res = await this.call({ method: "GET", path: "/templates", retry: "always" });
-    return ((await res.json()) as { templates: SandboxTemplate[] }).templates;
+    return ((await res.json()) as { templates: (SandboxTemplate | YourTemplate)[] }).templates;
+  }
+
+  /**
+   * Makes a new version of one of your templates from a Dockerfile and, unless
+   * wait is false, waits until it is built (decision 0065). Sandboxes then
+   * start from it with create({ template: name }). Throws TemplateBuildError
+   * when the build fails, with the end of its output; the version before, if
+   * any, stays in use. A machine that runs sandboxes builds it, with the
+   * internet for its RUN lines.
+   */
+  async buildTemplate(
+    name: string,
+    request: BuildTemplateRequest,
+    options: { wait?: boolean; timeoutMs?: number; intervalMs?: number; onProgress?: (t: YourTemplate) => void; signal?: AbortSignal } = {},
+  ): Promise<YourTemplate> {
+    const json: Record<string, unknown> = { dockerfile: request.dockerfile };
+    if (request.files !== undefined) json.files = request.files;
+    if (request.description !== undefined) json.description = request.description;
+    if (request.memoryMb !== undefined) json.memory_mb = request.memoryMb;
+    if (request.cpus !== undefined) json.cpus = request.cpus;
+    if (request.start !== undefined) json.start = request.start;
+    if (request.ready !== undefined) json.ready = request.ready;
+    const res = await this.call({ method: "PUT", path: `/templates/${enc(name)}`, json, retry: "never", signal: options.signal });
+    let t = (await res.json()) as YourTemplate;
+    if (options.wait === false) return t;
+    const version = t.latest.version;
+    const deadline = Date.now() + (options.timeoutMs ?? 45 * 60_000);
+    const interval = Math.max(50, options.intervalMs ?? 2000);
+    for (;;) {
+      if (t.latest.version !== version) throw new SandboxError(`The template ${name} has a newer version than ${version}: it was built again or deleted`, 0, "conflict");
+      if (t.latest.state === "ready") return t;
+      if (t.latest.state === "failed") throw new TemplateBuildError(t.log === undefined ? await this.getTemplate(name) : t);
+      options.onProgress?.(t);
+      if (Date.now() + interval > deadline) throw new SandboxError(`The template ${name}'s version ${version} did not finish building in time`, 0, "timeout");
+      await sleep(interval, options.signal);
+      t = await this.getTemplate(name);
+    }
+  }
+
+  /** One of your templates, with its Dockerfile, its newest build's output and its versions. */
+  async getTemplate(name: string): Promise<YourTemplate> {
+    const res = await this.call({ method: "GET", path: `/templates/${enc(name)}`, retry: "always" });
+    return (await res.json()) as YourTemplate;
+  }
+
+  /** Deletes one of your templates, all its versions: sandboxes from it keep running. Deleting one you don't keep is fine. */
+  async deleteTemplate(name: string): Promise<void> {
+    try {
+      await this.call({ method: "DELETE", path: `/templates/${enc(name)}`, retry: "always" });
+    } catch (error) {
+      if (!(error instanceof SandboxError) || error.code !== "not_found") throw error;
+    }
   }
 
   /** @internal */

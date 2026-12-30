@@ -15,7 +15,7 @@ import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { SandboxError } from "../src/index.ts";
-import type { Sandbox, SandboxData, Sandboxes, SandboxTemplateName } from "../src/index.ts";
+import type { Sandbox, SandboxData, Sandboxes, SandboxTemplateName, YourTemplate } from "../src/index.ts";
 
 export const SERVER_NAME = "meshly-sandboxes";
 const VERSION = "0.1.0";
@@ -26,6 +26,7 @@ export const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 /** What the agent is told about the tools when it connects. */
 const INSTRUCTIONS = `Meshly sandboxes are throw-away Linux computers (microVMs) for running code and commands away from this computer.
 Start one with sandbox_create. The templates are python (Python 3.12 with numpy, pandas, matplotlib, seaborn, scipy, scikit-learn, requests, pillow, openpyxl, beautifulsoup4, sympy), node (Node.js 22 with npm, TypeScript, tsx), base (Ubuntu 24.04 with bash, Python 3, git, curl, jq, sqlite3) and browser (Chromium with Playwright for Python).
+For a project that needs its own setup, sandbox_build_template makes a template of the person's from a Dockerfile (once, taking minutes); sandboxes then start from it in a second with sandbox_create's template set to its name.
 Run shell commands with sandbox_exec, or a whole script with sandbox_run_code. Commands run as root in /work.
 A sandbox has no internet unless sandbox_create's internet names the websites it may reach: pypi.org, *.github.com (its subdomains) or * for every website. Change them on a running sandbox with sandbox_set_internet. Without them, pip install, npm install and downloads fail: use what its template has, or make a custom one with sandbox_create's image and packages (installed once, with internet, when the template is made).
 For an API that needs a key (OpenAI, Anthropic, GitHub...), never ask for the key or put it in a sandbox: the person keeps it with Meshly (the dashboard's Sandboxes page), and sandbox_create's secrets names it. The sandbox's programs then find a placeholder in that variable (OPENAI_API_KEY, say), and their HTTPS calls to the key's websites carry the real key. sandbox_secrets lists the keys the person keeps.
@@ -38,6 +39,10 @@ To keep a sandbox for later without paying for its CPUs, pause it with sandbox_p
 const DEFAULT_TIMEOUT = 600; // a sandbox's life, in seconds, unless the agent asks otherwise
 const CREATE_WAIT_MS = 120_000; // how long sandbox_create waits for it to run
 const MAX_STATUS_WAIT = 300;
+const BUILD_WAIT = 600; // how long sandbox_build_template waits for its build, unless asked otherwise
+const MAX_BUILD_WAIT = 1800;
+const MAX_BUILD_LOG = 3000; // the end of a build's output an answer shows
+const BUILD_POLL_MS = 2000; // how often a build is looked at
 const MAX_STDOUT = 20_000; // characters of a command's output given back to the agent
 const MAX_STDERR = 10_000;
 const MAX_READ = 50_000;
@@ -146,14 +151,70 @@ const TOOLS: Tool[] = [
   {
     name: "sandbox_templates",
     title: "List sandbox templates",
-    description: "Lists the built-in templates a sandbox can start from, with what each has installed.",
-    properties: {},
+    description:
+      "Lists the templates a sandbox can start from: the built-in ones, with what each has installed, then the person's own (made with sandbox_build_template), with their state. " +
+      "With name, says how one of the person's is: its versions, and its newest build's error and output; with wait_seconds, waits that long for a build to finish.",
+    properties: {
+      name: { type: "string", description: "One of the person's templates, to see in full." },
+      wait_seconds: { type: "integer", minimum: 0, maximum: MAX_BUILD_WAIT, description: "With name: wait up to this long for its build to finish. Default 0." },
+    },
     required: [],
     annotations: { readOnlyHint: true, openWorldHint: true },
-    async run(_a, s) {
+    async run(a, s, signal) {
+      const name = str(a, "name");
+      if (name) return describeTemplate(await waitForBuild(s.sdk(), await s.sdk().getTemplate(name), (num(a, "wait_seconds") ?? 0) * 1000, signal));
       const ts = await s.sdk().templates();
       const sized = (t: { memory_mb?: number; cpus?: number }) => (t.memory_mb ? `; ${t.memory_mb} MB and ${t.cpus} CPU${t.cpus === 1 ? "" : "s"} unless asked otherwise` : "");
-      return ts.map((t) => `- ${t.name}: ${t.description} (${t.image}${sized(t)})`).join("\n") || "No templates.";
+      const line = (t: (typeof ts)[number]) => {
+        if (t.kind !== "yours") return `- ${t.name}: ${t.description} (${t.image}${sized(t)})`;
+        const state = t.version ? `ready, version ${t.version}` : t.state;
+        const newer = t.version && t.latest.version !== t.version ? `; its version ${t.latest.version} is ${t.latest.state}` : "";
+        return `- ${t.name} (the person's, ${state}${newer}): ${t.description || "from a Dockerfile"} (FROM ${t.image}${sized(t)})`;
+      };
+      return ts.map(line).join("\n") || "No templates.";
+    },
+  },
+  {
+    name: "sandbox_build_template",
+    title: "Build a template from a Dockerfile",
+    description:
+      "Makes a template of the person's from a Dockerfile, or a new version of one, and waits for its build (minutes: a machine builds the image, boots it and saves it). " +
+      "Sandboxes then start from it in about a second: sandbox_create with template set to its name. Its RUN lines have the internet; its sandboxes have only what sandbox_create gives them. " +
+      "Each FROM needs a pinned tag (python:3.12-slim, not python or :latest) and the image needs bash. Its ENV is kept; its CMD, ENTRYPOINT, USER and WORKDIR are not: use start for a program that should be running. " +
+      "If the build fails, the answer has its error and the end of its output; the version before, if any, stays in use.",
+    properties: {
+      name: { type: "string", description: "Its name: lower-case letters, digits and -, starting with a letter, at most 40 (my-app)." },
+      dockerfile: { type: "string", description: "The Dockerfile's text." },
+      files: {
+        type: "object",
+        additionalProperties: { type: "string" },
+        description: "Text files beside the Dockerfile for its COPY and ADD lines, by path (app/main.py) to their text. At most 100, 1 MB in all.",
+      },
+      start: { type: "string", description: "A shell command started in the background (in /work) before the template is saved, so each sandbox starts with it running: a server, for example." },
+      ready: { type: "string", description: "A shell command tried each second (up to 2 minutes) before the template is saved, until it succeeds: curl -sf localhost:8000, for example." },
+      description: { type: "string", description: "What it has, in a few words." },
+      memory_mb: { type: "integer", enum: [512, 1024, 2048, 4096], description: "Its sandboxes' memory unless sandbox_create asks for another. Default 512." },
+      cpus: { type: "integer", enum: [1, 2], description: "Its sandboxes' CPUs unless sandbox_create asks for another. Default 1." },
+      wait_seconds: { type: "integer", minimum: 0, maximum: MAX_BUILD_WAIT, description: `How long to wait for its build. Default ${BUILD_WAIT}; sandbox_templates with its name waits more.` },
+    },
+    required: ["name", "dockerfile"],
+    annotations: { openWorldHint: true },
+    async run(a, s, signal) {
+      const sdk = s.sdk();
+      const t = await sdk.buildTemplate(
+        str(a, "name") ?? "",
+        {
+          dockerfile: str(a, "dockerfile") ?? "",
+          ...(a.files !== undefined ? { files: a.files as Record<string, string> } : {}),
+          ...(str(a, "start") !== undefined ? { start: str(a, "start") } : {}),
+          ...(str(a, "ready") !== undefined ? { ready: str(a, "ready") } : {}),
+          ...(str(a, "description") !== undefined ? { description: str(a, "description") } : {}),
+          ...(num(a, "memory_mb") !== undefined ? { memoryMb: num(a, "memory_mb") } : {}),
+          ...(num(a, "cpus") !== undefined ? { cpus: num(a, "cpus") } : {}),
+        },
+        { wait: false, signal },
+      );
+      return describeTemplate(await waitForBuild(sdk, t, (num(a, "wait_seconds") ?? BUILD_WAIT) * 1000, signal));
     },
   },
   {
@@ -176,10 +237,14 @@ const TOOLS: Tool[] = [
     title: "Start a sandbox",
     description:
       "Starts a new sandbox (a throw-away Linux microVM, with no internet unless internet names websites) and waits until it runs, usually about a second. " +
-      "Give template for a built-in one, or image (and packages or build) for a custom one; a custom template's first start takes minutes, later ones a second. " +
+      "Give template for a built-in one or one of the person's (sandbox_build_template), or image (and packages or build) for a custom one; a custom template's first start takes minutes, later ones a second. " +
       "Answers its id, which the other tools take.",
     properties: {
-      template: { type: "string", enum: ["python", "node", "base", "browser"], description: "A built-in template; browser has Chromium and Playwright for Python. Default python, unless image is given." },
+      template: {
+        type: "string",
+        description:
+          "A built-in template (python, node, base, or browser, which has Chromium and Playwright for Python), or one of the person's by name (my-app, or my-app:3 for that version). Default python, unless image is given.",
+      },
       image: { type: "string", description: "A custom template: any container image with a tag, for example docker.io/library/golang:1.24. It needs bash." },
       packages: { type: "array", items: { type: "string" }, description: "A custom template: system packages installed into it (apt-get or dnf) when it is made." },
       build: { type: "string", description: "A custom template: a shell script run once, with internet, when it is made (for example pip install some-package)." },
@@ -637,6 +702,33 @@ class Session {
   }
 }
 
+/** Waits up to ms for a template's newest version to finish building: the template as it then is. */
+async function waitForBuild(sdk: Sandboxes, t: YourTemplate, ms: number, signal: AbortSignal): Promise<YourTemplate> {
+  const deadline = Date.now() + ms;
+  while (t.latest.state === "building" && Date.now() + BUILD_POLL_MS <= deadline) {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, BUILD_POLL_MS);
+      signal.addEventListener("abort", () => (clearTimeout(timer), reject(signal.reason)), { once: true });
+    });
+    t = await sdk.getTemplate(t.name);
+  }
+  if (t.latest.state === "failed" && t.log === undefined) t = await sdk.getTemplate(t.name);
+  return t;
+}
+
+function describeTemplate(t: YourTemplate): string {
+  const l = t.latest;
+  const lines = [`Template ${t.name} (FROM ${t.image}, ${t.memory_mb} MB, ${t.cpus} CPU${t.cpus === 1 ? "" : "s"}):`];
+  if (l.state === "building") {
+    const step = l.progress ? ` (${l.progress.step}${l.progress.percent !== undefined ? `, ${l.progress.percent}%` : ""}${l.progress.detail ? `: ${l.progress.detail}` : ""})` : "";
+    lines.push(`its version ${l.version} is still building${step}. Call sandbox_templates with name ${t.name} and wait_seconds to wait for it.`);
+  } else if (l.state === "ready") lines.push(`its version ${l.version} is built. Start sandboxes from it with sandbox_create's template ${t.name}.`);
+  else lines.push(`its version ${l.version} failed to build: ${l.error ?? "no reason given"}. Fix the Dockerfile and call sandbox_build_template again.`);
+  if (t.version && t.version !== l.version) lines.push(`Sandboxes start from its version ${t.version}, the newest that built.`);
+  if (l.state === "failed" && t.log) lines.push(`--- the end of its build's output ---\n${t.log.length > MAX_BUILD_LOG ? "[...]\n" + t.log.slice(-MAX_BUILD_LOG) : t.log}`);
+  return lines.join("\n");
+}
+
 /** Waits until it runs, up to ms: false if it still starts. Throws if it failed or ended. */
 async function waitFor(sb: Sandbox, ms: number, signal: AbortSignal): Promise<boolean> {
   try {
@@ -745,11 +837,13 @@ function problem(e: unknown): string {
     // Short of credits: the message says how many it needs and what else would do (a shorter time
     // limit, ending another sandbox); the hint gives the page that adds them.
     const hint =
-      e.code === "no_capacity" && /internet/.test(e.message)
+      (e.code === "no_capacity" && /internet/.test(e.message)) || (e.code === "not_ready" && /template/.test(e.message))
         ? undefined
-        : e.code === "no_credits" && e.addCreditsUrl
-          ? `Credits are added at ${e.addCreditsUrl}`
-          : HINTS[e.code];
+        : e.code === "conflict" && /building/.test(e.message)
+          ? "Wait for that build with sandbox_templates's name and wait_seconds"
+          : e.code === "no_credits" && e.addCreditsUrl
+            ? `Credits are added at ${e.addCreditsUrl}`
+            : HINTS[e.code];
     return `${e.message} (${e.code}${e.field ? `, ${e.field}` : ""})${hint ? `. ${hint}.` : ""}`;
   }
   if (e instanceof Error && (e.name === "AbortError" || e.name === "TimeoutError")) return "cancelled";

@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { after, before, describe, it } from "node:test";
-import { SandboxError, Sandboxes } from "../src/index.ts";
+import { SandboxError, Sandboxes, TemplateBuildError } from "../src/index.ts";
 import { KEY, startFake, type Fake } from "./sandbox-fake.ts";
 
 const isError = (status: number, code: string) => (e: unknown) => e instanceof SandboxError && e.status === status && e.code === code;
@@ -179,6 +179,44 @@ describe("Sandboxes", () => {
     const browser = templates.find((t) => t.name === "browser");
     assert.deepEqual([browser?.memory_mb, browser?.min_memory_mb, browser?.cpus], [2048, 1024, 2]);
     await assert.rejects(api.get("sbx_none"), isError(404, "not_found"));
+  });
+
+  it("builds a template from a Dockerfile, and starts sandboxes from it", async () => {
+    const seen: string[] = [];
+    const dockerfile = "FROM docker.io/library/python:3.12-slim\nCOPY app.py /srv/app.py\n";
+    const t = await api.buildTemplate(
+      "my-app",
+      { dockerfile, files: { "app.py": "print(1)\n" }, memoryMb: 1024, start: "python /srv/app.py", ready: "true" },
+      { intervalMs: 50, onProgress: (v) => seen.push(v.latest.state) },
+    );
+    assert.deepEqual([t.state, t.version, t.latest.state, t.image], ["ready", 1, "ready", "docker.io/library/python:3.12-slim"]);
+    assert.ok(seen.includes("building"));
+    assert.equal(fake.templates.get("my-app")?.view.files?.["app.py"], "print(1)\n");
+    const listed = (await api.templates()).find((x) => x.name === "my-app");
+    assert.equal(listed?.kind, "yours");
+    assert.equal(listed && "dockerfile" in listed, false, "the list leaves the Dockerfile out");
+    assert.equal((await api.getTemplate("my-app")).dockerfile, dockerfile);
+    const sb = await api.create({ template: "my-app" });
+    assert.deepEqual([sb.data.template, sb.data.image], ["my-app:1", "docker.io/library/python:3.12-slim"]);
+    await sb.kill();
+
+    // A failing build: its error and log; the version before stays in use.
+    const failed = await api.buildTemplate("my-app", { dockerfile: dockerfile + "RUN fail\n" }, { intervalMs: 50 }).catch((e: unknown) => e);
+    assert.ok(failed instanceof TemplateBuildError);
+    assert.match(failed.message, /version 2 failed to build: its build failed/);
+    assert.match(failed.log, /fail: not found/);
+    assert.deepEqual([failed.template.version, failed.template.state], [1, "ready"]);
+    await assert.rejects(api.create({ template: "my-app:2" }), isError(409, "not_ready"));
+
+    // Not waiting; one build at a time.
+    const building = await api.buildTemplate("my-app", { dockerfile }, { wait: false });
+    assert.equal(building.latest.state, "building");
+    await assert.rejects(api.buildTemplate("my-app", { dockerfile }), isError(409, "conflict"));
+    await assert.rejects(api.buildTemplate("other", { dockerfile: "RUN true" }), isError(400, "invalid_request"));
+
+    await api.deleteTemplate("my-app");
+    await api.deleteTemplate("my-app");
+    await assert.rejects(api.getTemplate("my-app"), isError(404, "not_found"));
   });
 
   it("starts one with websites it may reach, and changes them while it runs", async () => {

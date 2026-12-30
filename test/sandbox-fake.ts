@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { SandboxData } from "../src/index.ts";
+import type { SandboxData, TemplateVersion, YourTemplate } from "../src/index.ts";
 
 // A fake of the sandbox API (contracts/sandbox-api.yaml): sandboxes in memory
 // that run after a few polls, commands answered by a table, files in a map.
@@ -13,6 +13,8 @@ export interface Fake {
   boxes: Map<string, { data: SandboxData; polls: number; files: Files }>;
   /** The API keys kept: name to value and websites. */
   secrets: Map<string, { value: string; hosts: string[] }>;
+  /** Your templates (decision 0065): each version builds after two polls; a Dockerfile with "fail" in it fails. */
+  templates: Map<string, { view: YourTemplate; polls: number }>;
   creates: { body: Record<string, unknown>; idem: string | undefined }[];
   execs: Record<string, unknown>[];
   /** The bodies terminal addresses were asked for with. */
@@ -38,7 +40,7 @@ function json(res: ServerResponse, status: number, v: unknown) {
 }
 
 export async function startFake(): Promise<Fake> {
-  const fake: Fake = { url: "", boxes: new Map(), secrets: new Map(), creates: [], execs: [], terminals: [], failNext: [], close: async () => {} };
+  const fake: Fake = { url: "", boxes: new Map(), secrets: new Map(), templates: new Map(), creates: [], execs: [], terminals: [], failNext: [], close: async () => {} };
   const byIdem = new Map<string, string>();
   let n = 0;
   const server = createServer(async (req, res) => {
@@ -74,8 +76,52 @@ export async function startFake(): Promise<Fake> {
         return json(res, had ? 200 : 201, view(name));
       }
     }
+    const tm = p.match(/^\/templates\/([^/]+)$/);
+    if (tm) {
+      const name = decodeURIComponent(tm[1] ?? "");
+      const had = fake.templates.get(name);
+      if (req.method === "PUT") {
+        const b = JSON.parse((await body(req)).toString()) as Record<string, unknown>;
+        const dockerfile = String(b.dockerfile ?? "");
+        const from = dockerfile.match(/^FROM\s+(\S+)/im)?.[1];
+        if (!from) return json(res, 400, { error: "dockerfile: it has no FROM line", code: "invalid_request", field: "dockerfile" });
+        if (had?.view.latest.state === "building") return json(res, 409, { error: `the template ${name} is building its version ${had.view.latest.version}`, code: "conflict" });
+        const now = new Date().toISOString();
+        const latest: TemplateVersion = { version: (had?.view.latest.version ?? 0) + 1, state: "building", progress: { step: "queued", percent: 0 }, created_at: now };
+        const view: YourTemplate = {
+          name, kind: "yours", description: String(b.description ?? ""), image: from, memory_mb: Number(b.memory_mb ?? 512), cpus: Number(b.cpus ?? 1),
+          state: had?.view.version ? "ready" : "building", version: had?.view.version ?? 0, latest,
+          dockerfile, files: (b.files as Record<string, string> | undefined) ?? {}, start: b.start as string | undefined, ready: b.ready as string | undefined,
+          versions: [latest, ...(had?.view.versions ?? [])], created_at: had?.view.created_at ?? now, updated_at: now,
+        };
+        fake.templates.set(name, { view, polls: 0 });
+        return json(res, 202, view);
+      }
+      if (!had) return json(res, 404, { error: "you keep no template named " + name, code: "not_found" });
+      if (req.method === "DELETE") {
+        fake.templates.delete(name);
+        res.writeHead(204).end();
+        return;
+      }
+      if (req.method === "GET") {
+        const v = had.view;
+        if (v.latest.state === "building" && ++had.polls >= 2) {
+          const failed = /fail/.test(v.dockerfile ?? "");
+          Object.assign(v.latest, failed ? { state: "failed", error: "its build failed: RUN exited with 1" } : { state: "ready", built_at: new Date().toISOString() });
+          delete v.latest.progress;
+          v.log = failed ? "STEP 2/2: RUN fail\n/bin/sh: fail: not found\n" : "STEP 1/1: FROM " + v.image + "\n";
+          if (!failed) Object.assign(v, { version: v.latest.version, state: "ready" });
+          else if (!v.version) v.state = "failed";
+        }
+        return json(res, 200, v);
+      }
+    }
     if (req.method === "POST" && p === "/sandboxes") {
       const b = JSON.parse((await body(req)).toString()) as Record<string, unknown>;
+      const [own, pin] = String(b.template ?? "").split(":");
+      const yours = fake.templates.get(own ?? "")?.view;
+      if (yours && (pin ? !yours.versions?.some((v) => v.version === Number(pin) && v.state === "ready") : !yours.version))
+        return json(res, 409, { error: `your template ${b.template} isn't built`, code: "not_ready" });
       const idem = req.headers["idempotency-key"] as string | undefined;
       fake.creates.push({ body: b, idem });
       if (idem && byIdem.has(idem)) return json(res, 200, fake.boxes.get(byIdem.get(idem) ?? "")?.data);
@@ -88,7 +134,7 @@ export async function startFake(): Promise<Fake> {
       const browser = b.template === "browser";
       const id = `sbx_${String(++n).padStart(20, "0")}`;
       const data: SandboxData = {
-        id, template: String(b.template ?? "base"), image: "docker.io/library/python:3.12-slim", state: "starting",
+        id, template: yours ? `${own}:${pin || yours.version}` : String(b.template ?? "base"), image: yours?.image ?? "docker.io/library/python:3.12-slim", state: "starting",
         progress: { step: "queued", percent: 0 }, memory_mb: Number(b.memory_mb ?? (browser ? 2048 : 512)), cpus: Number(b.cpus ?? (browser ? 2 : 1)),
         timeout_seconds: Number(b.timeout_seconds ?? 300), on_timeout: b.on_timeout === "pause" ? "pause" : "end", created_at: new Date().toISOString(),
         ...(allow.length ? { internet: { allow } } : {}),
@@ -104,8 +150,9 @@ export async function startFake(): Promise<Fake> {
     if (req.method === "GET" && p === "/templates")
       return json(res, 200, {
         templates: [
-          { name: "python", description: "Python", image: "python:3.12-slim", memory_mb: 512, cpus: 1 },
-          { name: "browser", description: "Chromium with Playwright", image: "ubuntu:24.04", memory_mb: 2048, min_memory_mb: 1024, cpus: 2 },
+          { name: "python", kind: "built-in", description: "Python", image: "python:3.12-slim", memory_mb: 512, cpus: 1 },
+          { name: "browser", kind: "built-in", description: "Chromium with Playwright", image: "ubuntu:24.04", memory_mb: 2048, min_memory_mb: 1024, cpus: 2 },
+          ...[...fake.templates.values()].map(({ view: { dockerfile, files, start, ready, log, versions, ...short } }) => short),
         ],
       });
     if (!box || !m) return json(res, 404, { error: "no such path", code: "not_found" });

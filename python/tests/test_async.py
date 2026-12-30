@@ -167,6 +167,16 @@ class AsyncSandboxesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sb.outgoing_address, "203.0.113.7")
         self.assertIsNone((await self.api.create("base")).outgoing_address)
 
+    async def test_builds_a_template_and_starts_one_from_it(self) -> None:
+        t = await self.api.build_template("web", "FROM docker.io/library/node:22-slim\n", interval=0.05)
+        self.assertEqual((t.state, t.version), ("ready", 1))
+        self.assertEqual((await self.api.template("web")).dockerfile, "FROM docker.io/library/node:22-slim\n")
+        self.assertIn("web", [x.name for x in await self.api.templates() if x.kind == "yours"])
+        async with self.api.create("web") as sb:
+            self.assertEqual(sb.data["image"], "docker.io/library/node:22-slim")
+        await self.api.delete_template("web")
+        await self.api.delete_template("web")
+
     async def test_gets_lists_and_tells_the_templates(self) -> None:
         sb = await self.api.create()
         self.assertEqual((await self.api.get(sb.id)).id, sb.id)
