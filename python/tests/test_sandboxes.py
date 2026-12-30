@@ -217,6 +217,18 @@ class SandboxesTest(unittest.TestCase):
                 raise RuntimeError("the agent's code broke")
         self.assertEqual(self.fake.boxes[sb.id]["data"]["state"], "ended")
 
+    def test_asks_to_start_again_elsewhere_only_when_told_to(self) -> None:
+        with self.api.create("python", on_machine_loss="restart") as sb:
+            self.assertEqual(self.fake.creates[-1]["body"]["on_machine_loss"], "restart")
+            self.assertEqual(sb.on_machine_loss, "restart")
+            self.assertEqual(sb.restarts, 0)
+        with self.api.create("python") as sb:
+            self.assertNotIn("on_machine_loss", self.fake.creates[-1]["body"])
+            self.assertEqual(sb.on_machine_loss, "fail")
+        with self.assertRaises(SandboxError) as e:
+            self.api.create("python", on_machine_loss="move")
+        self.assertEqual(e.exception.code, "invalid_request")
+
     def test_pauses_one_keeps_it_out_of_a_with_block_and_resumes_it(self) -> None:
         with self.api.create("python", on_timeout="pause") as sb:
             self.assertEqual(self.fake.creates[-1]["body"]["on_timeout"], "pause")

@@ -66,6 +66,13 @@ export interface SandboxData {
   outgoing_address?: string;
   /** Your volumes it has, and where (decision 0066). */
   volumes?: { name: string; path: string }[];
+  /**
+   * What losing its machine does to it (decision 0067): it fails, or it
+   * starts again on another machine ("restart": state goes back to starting).
+   */
+  on_machine_loss?: "fail" | "restart";
+  /** How often it started again on another machine. */
+  restarts?: number;
 }
 
 /**
@@ -86,6 +93,11 @@ export interface SandboxVolume {
   unavailable?: string;
   created_at: string;
   last_used_at?: string;
+  /**
+   * When its newest copy off its machine was made (decision 0067): if that
+   * machine dies, the volume moves to another as it was then.
+   */
+  copied_at?: string;
 }
 
 /**
@@ -239,9 +251,17 @@ export interface CreateSandboxRequest {
    * Your volumes it has (decision 0066), by where it has them: { "/data":
    * "my-data" } mounts the volume my-data at /data. At most 2. A volume is
    * in one sandbox at a time, and is kept on the machine where its first
-   * sandbox ran: later ones run there too.
+   * sandbox ran: later ones run there too (if that machine dies, the volume
+   * moves to another as its newest copy left it, about a minute old).
    */
   volumes?: Record<string, string>;
+  /**
+   * What losing its machine does to it (decision 0067): "fail" (the
+   * default), or "restart": it starts again on another machine, from its
+   * template, with its volumes as their newest copies left them. What it had
+   * in memory and outside its volumes is lost; its id, links and keys stay.
+   */
+  onMachineLoss?: "fail" | "restart";
 }
 
 export interface SandboxesOptions {
@@ -493,6 +513,7 @@ export class Sandboxes {
     if (request.secrets !== undefined) body.secrets = request.secrets;
     if (request.fixedAddress) body.fixed_address = true;
     if (request.volumes !== undefined) body.volumes = Object.entries(request.volumes).map(([path, name]) => ({ name, path }));
+    if (request.onMachineLoss !== undefined) body.on_machine_loss = request.onMachineLoss;
     const res = await this.call({
       method: "POST",
       path: "/sandboxes",

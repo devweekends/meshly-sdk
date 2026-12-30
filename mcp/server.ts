@@ -35,7 +35,9 @@ To show the person a website or app that runs in a sandbox, start its server in 
 Move files from and to this computer with sandbox_upload and sandbox_download, or write and read text files with sandbox_write_file and sandbox_read_file.
 Every minute a sandbox runs costs credits: end it with sandbox_end when the task is done. It also ends when its time runs out (sandbox_create's timeout_seconds, changed with sandbox_set_timeout) and when this server stops.
 To keep a sandbox for later without paying for its CPUs, pause it with sandbox_pause: its machine saves it, and sandbox_resume carries on where it was, with the programs it ran, even after this server restarts. A paused sandbox is kept 7 days.
-A sandbox's files go when it ends. To keep some for later sandboxes (a project, a database, downloaded models), put them on one of the person's volumes: sandbox_create_volume makes one (once), and sandbox_create's volumes puts it at a folder, such as /data. What sandboxes write in that folder is kept for the next sandbox made with the volume. sandbox_volumes lists the person's volumes. A volume is in one sandbox at a time.`;
+A sandbox's files go when it ends. To keep some for later sandboxes (a project, a database, downloaded models), put them on one of the person's volumes: sandbox_create_volume makes one (once), and sandbox_create's volumes puts it at a folder, such as /data. What sandboxes write in that folder is kept for the next sandbox made with the volume. sandbox_volumes lists the person's volumes. A volume is in one sandbox at a time. Its machine copies it off about every minute: if that machine dies, the volume moves to another as its newest copy left it.
+
+A sandbox runs on someone's machine, which can go offline. For long work give sandbox_create on_machine_loss "restart": it then starts again on another machine (from its template; its volumes as their newest copies left them; what was in memory or outside its volumes is gone). Its state goes back to starting meanwhile: wait with sandbox_status, then carry on from what is on its volumes.`;
 
 const DEFAULT_TIMEOUT = 600; // a sandbox's life, in seconds, unless the agent asks otherwise
 const CREATE_WAIT_MS = 120_000; // how long sandbox_create waits for it to run
@@ -314,6 +316,12 @@ const TOOLS: Tool[] = [
           "The person's volumes it has, by folder: {\"/data\": \"my-project\"} (at most 2; sandbox_volumes lists them, sandbox_create_volume makes one). " +
           "What it writes in that folder is kept for the next sandbox made with the volume. A volume is in one sandbox at a time.",
       },
+      on_machine_loss: {
+        type: "string",
+        enum: ["fail", "restart"],
+        description:
+          "What its machine going offline does to it: it fails (the default), or it starts again on another machine (restart), from its template, with its volumes as their newest copies left them. For long work: keep what matters on a volume.",
+      },
     },
     required: [],
     annotations: { openWorldHint: true },
@@ -335,6 +343,7 @@ const TOOLS: Tool[] = [
           ...(Array.isArray(a.secrets) && a.secrets.length ? { secrets: a.secrets as string[] } : {}),
           ...(a.fixed_address === true ? { fixedAddress: true } : {}),
           ...(a.volumes && typeof a.volumes === "object" && Object.keys(a.volumes).length ? { volumes: a.volumes as Record<string, string> } : {}),
+          ...(str(a, "on_machine_loss") !== undefined ? { onMachineLoss: str(a, "on_machine_loss") as "fail" | "restart" } : {}),
         },
         { wait: false, signal },
       );
@@ -785,7 +794,8 @@ function describeVolume(v: SandboxVolume): string {
   const used = v.last_used_at ? `, last used ${v.last_used_at}` : "";
   const state =
     v.state === "in_use" ? `in the sandbox ${v.sandbox}` : v.state === "new" ? "new: empty, no sandbox has had it yet" : `ready, with what sandboxes wrote to it${used}`;
-  return `- ${v.name} (${v.size_gb} GB): ${state}${v.unavailable ? `. Not usable now: ${v.unavailable}` : ""}`;
+  const copied = v.copied_at ? `. Newest copy off its machine: ${v.copied_at}` : "";
+  return `- ${v.name} (${v.size_gb} GB): ${state}${copied}${v.unavailable ? `. Not usable now: ${v.unavailable}` : ""}`;
 }
 
 function describe(d: SandboxData): string {
@@ -812,6 +822,10 @@ function describe(d: SandboxData): string {
     lines.push(`API keys: ${d.secrets.join(", ")} (each variable holds a placeholder; calls to the key's websites carry the key).`);
   if (d.volumes?.length && d.state !== "ended" && d.state !== "failed")
     lines.push(`Volumes: ${d.volumes.map((v) => `${v.name} at ${v.path}`).join(", ")} (what it writes there is kept for later sandboxes).`);
+  if (d.on_machine_loss === "restart" && d.state !== "ended" && d.state !== "failed")
+    lines.push(
+      `If its machine goes offline it starts again on another one (from its template; its volumes as their newest copies left them).${d.restarts ? ` It has done so ${d.restarts} time${d.restarts === 1 ? "" : "s"}: what was in memory or outside its volumes then is gone.` : ""}`,
+    );
   if (d.outgoing_address && d.state !== "ended" && d.state !== "failed")
     lines.push(`Outgoing address: ${d.outgoing_address} (websites see its connections come from there).`);
   if (d.internet && (d.state === "running" || d.state === "starting")) {

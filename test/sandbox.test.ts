@@ -294,6 +294,18 @@ describe("Sandboxes", () => {
     await plain.kill();
   });
 
+  it("asks to start again on another machine only when told to", async () => {
+    const restarts = await api.create({ template: "python", onMachineLoss: "restart" });
+    assert.equal(fake.creates.at(-1)?.body.on_machine_loss, "restart");
+    assert.equal(restarts.data.on_machine_loss, "restart");
+    await restarts.kill();
+    const plain = await api.create({ template: "python" });
+    assert.equal("on_machine_loss" in (fake.creates.at(-1)?.body ?? {}), false);
+    assert.equal(plain.data.on_machine_loss, "fail");
+    await plain.kill();
+    await assert.rejects(api.create({ template: "python", onMachineLoss: "move" as "restart" }), isError(400, "invalid_request"));
+  });
+
   it("keeps a volume's files for the next sandbox made with it", async () => {
     const v = await api.volumes.create("data", { sizeGb: 2 });
     assert.deepEqual([v.name, v.size_gb, v.state], ["data", 2, "new"]);

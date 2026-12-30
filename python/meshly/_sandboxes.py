@@ -196,6 +196,9 @@ class Volume:
     unavailable: Optional[str] = None
     created_at: str = ""
     last_used_at: Optional[str] = None
+    #: When its newest copy off its machine was made (decision 0067): if
+    #: that machine dies, the volume moves to another as it was then.
+    copied_at: Optional[str] = None
 
     @staticmethod
     def _of(d: Mapping[str, Any]) -> "Volume":
@@ -207,6 +210,7 @@ class Volume:
             unavailable=d.get("unavailable") or None,
             created_at=str(d.get("created_at", "")),
             last_used_at=d.get("last_used_at") or None,
+            copied_at=d.get("copied_at") or None,
         )
 
 
@@ -433,6 +437,7 @@ class Sandboxes:
         secrets: Optional[Iterable[str]] = None,
         fixed_address: bool = False,
         volumes: Optional[Mapping[str, str]] = None,
+        on_machine_loss: Optional[str] = None,
         wait: bool = True,
         wait_timeout: float = 1200.0,
         on_progress: Optional[Progress] = None,
@@ -459,7 +464,12 @@ class Sandboxes:
         volumes gives it your volumes (create_volume) by where it has them,
         {"/data": "my-project"}, at most 2: what it writes there is kept for
         the next sandbox made with them (decision 0066). A volume is in one
-        sandbox at a time.
+        sandbox at a time; if its machine dies, it moves to another as its
+        newest copy left it, about a minute old (decision 0067).
+        on_machine_loss is what losing its machine does to it: "fail" (the
+        default), or "restart": it starts again on another machine, from its
+        template, with its volumes as their newest copies left them; what it
+        had in memory and outside its volumes is lost (decision 0067).
 
         It raises SandboxError when it fails to start. When waiting stops
         early (it doesn't start within wait_timeout seconds, or the wait is
@@ -494,6 +504,8 @@ class Sandboxes:
             body["fixed_address"] = True
         if volumes is not None:
             body["volumes"] = [{"name": str(name), "path": str(path)} for path, name in volumes.items()]
+        if on_machine_loss is not None:
+            body["on_machine_loss"] = on_machine_loss
         res = self._call(
             "POST",
             "/sandboxes",
@@ -762,6 +774,17 @@ class Sandbox:
     def on_timeout(self) -> str:
         """What its time running out does: end, or pause."""
         return str(self.data.get("on_timeout") or "end")
+
+    @property
+    def on_machine_loss(self) -> str:
+        """What losing its machine does to it: fail, or restart (start again
+        on another machine; decision 0067)."""
+        return str(self.data.get("on_machine_loss") or "fail")
+
+    @property
+    def restarts(self) -> int:
+        """How often it started again on another machine."""
+        return int(self.data.get("restarts") or 0)
 
     @property
     def expires_at(self) -> Optional[str]:

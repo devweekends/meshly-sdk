@@ -315,6 +315,14 @@ class AsyncSandbox:
         return self.sync.on_timeout
 
     @property
+    def on_machine_loss(self) -> str:
+        return self.sync.on_machine_loss
+
+    @property
+    def restarts(self) -> int:
+        return self.sync.restarts
+
+    @property
     def paused_mb(self) -> int:
         return self.sync.paused_mb
 

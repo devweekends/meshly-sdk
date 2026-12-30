@@ -448,6 +448,17 @@ describe("the sandbox MCP server", () => {
     await api.volumes.delete("work");
   });
 
+  it("starts a sandbox that starts again elsewhere if its machine dies, and says it", async () => {
+    const c = connect(api);
+    const made = await c.tool("sandbox_create", { template: "python", on_machine_loss: "restart" });
+    assert.match(made.text, /If its machine goes offline it starts again on another one/);
+    assert.equal(fake.creates.at(-1)?.body.on_machine_loss, "restart");
+    const plain = await c.tool("sandbox_create", { template: "python" });
+    assert.doesNotMatch(plain.text, /starts again on another/);
+    assert.equal("on_machine_loss" in (fake.creates.at(-1)?.body ?? {}), false);
+    await c.close();
+  });
+
   it("starts a sandbox with a fixed outgoing address, and says it", async () => {
     const c = connect(api);
     const made = await c.tool("sandbox_create", { template: "python", internet: ["api.stripe.com"], fixed_address: true });

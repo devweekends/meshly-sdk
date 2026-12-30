@@ -235,6 +235,8 @@ class Fake:
                 return _json(h, 409, {"error": f"the volume {vol['name']} is in use by the sandbox {v['sandbox']}", "code": "conflict", "field": "volumes"})
             if vol["path"].startswith("/etc"):
                 return _json(h, 400, {"error": f"{vol['path']} is the sandbox's own", "code": "invalid_request", "field": "volumes"})
+        if b.get("on_machine_loss", "fail") not in ("fail", "restart"):
+            return _json(h, 400, {"error": 'on_machine_loss is "fail" or "restart"', "code": "invalid_request", "field": "on_machine_loss"})
         allow = (b.get("internet") or {}).get("allow") or []
         if any(" " in a for a in allow):
             return _json(h, 400, {"error": "internet.allow: not a website's name", "code": "invalid_request", "field": "internet"})
@@ -251,6 +253,7 @@ class Fake:
             "cpus": b.get("cpus", 2 if browser else 1),
             "timeout_seconds": b.get("timeout_seconds", 300),
             "on_timeout": b.get("on_timeout", "end"),
+            "on_machine_loss": b.get("on_machine_loss", "fail"),
             "created_at": _now(),
         }
         if b.get("metadata"):

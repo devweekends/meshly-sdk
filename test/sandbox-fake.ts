@@ -176,6 +176,8 @@ export async function startFake(): Promise<Fake> {
         if (v.state === "in_use") return json(res, 409, { error: `the volume ${vol.name} is in use by the sandbox ${v.sandbox}`, code: "conflict", field: "volumes" });
         if (vol.path.startsWith("/etc")) return json(res, 400, { error: vol.path + " is the sandbox's own", code: "invalid_request", field: "volumes" });
       }
+      if (b.on_machine_loss !== undefined && b.on_machine_loss !== "fail" && b.on_machine_loss !== "restart")
+        return json(res, 400, { error: 'on_machine_loss is "fail" or "restart"', code: "invalid_request", field: "on_machine_loss" });
       const browser = b.template === "browser";
       const id = `sbx_${String(++n).padStart(20, "0")}`;
       const data: SandboxData = {
@@ -186,6 +188,7 @@ export async function startFake(): Promise<Fake> {
         ...(secrets.length ? { secrets: [...new Set(secrets)] } : {}),
         ...(b.fixed_address === true ? { outgoing_address: "203.0.113.7" } : {}),
         ...(volumes.length ? { volumes } : {}),
+        on_machine_loss: b.on_machine_loss === "restart" ? "restart" : "fail",
       };
       // A volume's files show at its path (the sandbox's own files are a map of their own).
       const files: Files = new Map();

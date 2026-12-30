@@ -132,6 +132,9 @@ class AsyncSandboxesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((made["state"], made.get("end_reason")), ("ended", "deleted"))
 
     async def test_pauses_and_resumes_and_async_with_keeps_a_paused_one(self) -> None:
+        async with self.api.create("python", on_machine_loss="restart") as sb:
+            self.assertEqual(sb.on_machine_loss, "restart")
+            self.assertEqual(sb.restarts, 0)
         async with self.api.create("python", on_timeout="pause") as sb:
             self.assertEqual(sb.on_timeout, "pause")
             await sb.pause()
