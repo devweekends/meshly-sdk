@@ -93,6 +93,7 @@ export async function startFake(): Promise<Fake> {
         timeout_seconds: Number(b.timeout_seconds ?? 300), on_timeout: b.on_timeout === "pause" ? "pause" : "end", created_at: new Date().toISOString(),
         ...(allow.length ? { internet: { allow } } : {}),
         ...(secrets.length ? { secrets: [...new Set(secrets)] } : {}),
+        ...(b.fixed_address === true ? { outgoing_address: "203.0.113.7" } : {}),
       };
       // broken fails to start; slow never does.
       fake.boxes.set(id, { data, polls: b.template === "broken" ? -1 : b.template === "slow" ? -2 : 0, files: new Map() });

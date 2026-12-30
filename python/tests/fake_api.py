@@ -225,6 +225,8 @@ class Fake:
             data["internet"] = {"allow": allow}
         if secrets:
             data["secrets"] = list(dict.fromkeys(secrets))
+        if b.get("fixed_address") is True:
+            data["outgoing_address"] = "203.0.113.7"
         polls = {"broken": -1, "slow": -2}.get(b.get("template", ""), 0)
         self.boxes[sid] = {"data": data, "polls": polls, "files": {}}
         if idem:

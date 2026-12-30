@@ -204,6 +204,11 @@ const TOOLS: Tool[] = [
         description:
           "Names of API keys the person keeps (sandbox_secrets lists them), such as OPENAI_API_KEY. Its programs find a placeholder in each one's variable, and their HTTPS calls to the key's websites carry the real key; those websites are reachable without internet.",
       },
+      fixed_address: {
+        type: "boolean",
+        description:
+          "Its internet leaves from one fixed address (its gateway's), wherever it runs: for an API or database that lets in only addresses it knows. The answer says the address. Default false.",
+      },
     },
     required: [],
     annotations: { openWorldHint: true },
@@ -223,6 +228,7 @@ const TOOLS: Tool[] = [
           metadata: { client: SERVER_NAME },
           ...(Array.isArray(a.internet) && a.internet.length ? { internet: { allow: a.internet as string[] } } : {}),
           ...(Array.isArray(a.secrets) && a.secrets.length ? { secrets: a.secrets as string[] } : {}),
+          ...(a.fixed_address === true ? { fixedAddress: true } : {}),
         },
         { wait: false, signal },
       );
@@ -664,6 +670,8 @@ function describe(d: SandboxData): string {
     lines.push(`Shared ports: ${d.previews.map((p) => `${p.port} at ${p.url}`).join(", ")}.`);
   if (d.secrets?.length && d.state !== "ended" && d.state !== "failed")
     lines.push(`API keys: ${d.secrets.join(", ")} (each variable holds a placeholder; calls to the key's websites carry the key).`);
+  if (d.outgoing_address && d.state !== "ended" && d.state !== "failed")
+    lines.push(`Outgoing address: ${d.outgoing_address} (websites see its connections come from there).`);
   if (d.internet && (d.state === "running" || d.state === "starting")) {
     lines.push(d.internet.allow.includes("*") ? "It may reach every website." : `It may reach these websites: ${d.internet.allow.join(", ")}.`);
     if (d.internet.blocked?.length) lines.push(`Names its filter turned away lately (not in its list, or with only private addresses): ${d.internet.blocked.join(", ")}.`);

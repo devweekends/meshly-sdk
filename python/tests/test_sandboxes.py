@@ -318,6 +318,14 @@ class SandboxesTest(unittest.TestCase):
         self.api.delete_secret("OPENAI_API_KEY")  # Deleting a deleted one is fine.
         self.assertEqual(self.api.secrets(), [])
 
+    def test_asks_for_a_fixed_outgoing_address_only_when_told_to(self) -> None:
+        sb = self.api.create("python")
+        self.assertNotIn("fixed_address", self.fake.creates[-1]["body"])
+        self.assertIsNone(sb.outgoing_address)
+        sb = self.api.create("python", fixed_address=True)
+        self.assertIs(self.fake.creates[-1]["body"]["fixed_address"], True)
+        self.assertEqual(sb.outgoing_address, "203.0.113.7")
+
     def test_lists_gets_and_tells_the_templates(self) -> None:
         a, b = self.api.create(), self.api.create()
         b.kill()

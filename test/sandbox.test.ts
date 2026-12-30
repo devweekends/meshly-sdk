@@ -244,4 +244,15 @@ describe("Sandboxes", () => {
     await api.secrets.delete("OPENAI_API_KEY"); // deleting a deleted one is fine
     assert.deepEqual(await api.secrets.list(), []);
   });
+
+  it("asks for a fixed outgoing address only when told to", async () => {
+    const fixed = await api.create({ template: "python", internet: { allow: ["api.stripe.com"] }, fixedAddress: true });
+    assert.equal(fake.creates.at(-1)?.body.fixed_address, true);
+    assert.equal(fixed.data.outgoing_address, "203.0.113.7");
+    await fixed.kill();
+    const plain = await api.create({ template: "python" });
+    assert.equal("fixed_address" in (fake.creates.at(-1)?.body ?? {}), false);
+    assert.equal(plain.data.outgoing_address, undefined);
+    await plain.kill();
+  });
 });

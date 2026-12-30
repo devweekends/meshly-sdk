@@ -271,6 +271,10 @@ class AsyncSandbox:
         return self.sync.secrets
 
     @property
+    def outgoing_address(self) -> Optional[str]:
+        return self.sync.outgoing_address
+
+    @property
     def metadata(self) -> Dict[str, str]:
         return self.sync.metadata
 

@@ -162,6 +162,11 @@ class AsyncSandboxesTest(unittest.IsolatedAsyncioTestCase):
         await self.api.delete_secret("GITHUB_TOKEN")
         self.assertEqual(await self.api.secrets(), [])
 
+    async def test_asks_for_a_fixed_outgoing_address(self) -> None:
+        sb = await self.api.create("base", fixed_address=True)
+        self.assertEqual(sb.outgoing_address, "203.0.113.7")
+        self.assertIsNone((await self.api.create("base")).outgoing_address)
+
     async def test_gets_lists_and_tells_the_templates(self) -> None:
         sb = await self.api.create()
         self.assertEqual((await self.api.get(sb.id)).id, sb.id)

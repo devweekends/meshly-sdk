@@ -327,6 +327,7 @@ class Sandboxes:
         metadata: Optional[Mapping[str, str]] = None,
         internet: Union[Iterable[str], Mapping[str, Iterable[str]], None] = None,
         secrets: Optional[Iterable[str]] = None,
+        fixed_address: bool = False,
         wait: bool = True,
         wait_timeout: float = 1200.0,
         on_progress: Optional[Progress] = None,
@@ -346,7 +347,10 @@ class Sandboxes:
         API keys (set_secret) its programs may use (decision 0063): each
         one's variable holds a placeholder, never the key, and its machine
         puts the key in its HTTPS calls to the key's websites, which it may
-        reach even when they aren't in internet.
+        reach even when they aren't in internet. fixed_address=True sends its
+        internet out from its gateway's fixed address (outgoing_address),
+        wherever it runs, for an API that lets in only addresses it knows
+        (decision 0064); with the gateway out of reach it has no internet.
 
         It raises SandboxError when it fails to start. When waiting stops
         early (it doesn't start within wait_timeout seconds, or the wait is
@@ -377,6 +381,8 @@ class Sandboxes:
             body["internet"] = {"allow": [str(a) for a in allow]}
         if secrets is not None:
             body["secrets"] = [str(s) for s in secrets]
+        if fixed_address:
+            body["fixed_address"] = True
         res = self._call(
             "POST",
             "/sandboxes",
@@ -577,6 +583,12 @@ class Sandbox:
     def secrets(self) -> List[str]:
         """The names of the API keys it was made with (decision 0063)."""
         return [str(s) for s in self.data.get("secrets") or ()]
+
+    @property
+    def outgoing_address(self) -> Optional[str]:
+        """With a fixed outgoing address: the address websites see its
+        connections come from, its gateway's (decision 0064); None otherwise."""
+        return self.data.get("outgoing_address") or None
 
     @property
     def metadata(self) -> Dict[str, str]:

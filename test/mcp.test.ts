@@ -417,6 +417,14 @@ describe("the sandbox MCP server", () => {
     await api.secrets.delete("OPENAI_API_KEY");
   });
 
+  it("starts a sandbox with a fixed outgoing address, and says it", async () => {
+    const c = connect(api);
+    const made = await c.tool("sandbox_create", { template: "python", internet: ["api.stripe.com"], fixed_address: true });
+    assert.match(made.text, /Outgoing address: 203\.0\.113\.7/);
+    assert.equal(fake.creates.at(-1)?.body.fixed_address, true);
+    await c.close();
+  });
+
   it("says to set the key when it has none", async () => {
     const c = connect(undefined);
     const r = await c.tool("sandbox_create", {});

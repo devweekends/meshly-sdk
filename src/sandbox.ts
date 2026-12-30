@@ -58,6 +58,8 @@ export interface SandboxData {
   previews?: SandboxPreview[];
   /** The names of the API keys it was made with (decision 0063). */
   secrets?: string[];
+  /** With a fixed outgoing address: the address websites see its connections come from, its gateway's (decision 0064). */
+  outgoing_address?: string;
 }
 
 /**
@@ -129,6 +131,13 @@ export interface CreateSandboxRequest {
    * it may reach even when they aren't on its internet list.
    */
   secrets?: string[];
+  /**
+   * Its internet leaves from its gateway's fixed address (data.outgoing_address),
+   * wherever it runs, never its machine's (decision 0064): for an API that
+   * allows only known addresses. With the gateway out of reach it has no
+   * internet. Fails with not_supported where the platform has no gateway.
+   */
+  fixedAddress?: boolean;
 }
 
 export interface SandboxesOptions {
@@ -375,6 +384,7 @@ export class Sandboxes {
     if (request.metadata !== undefined) body.metadata = request.metadata;
     if (request.internet !== undefined) body.internet = { allow: request.internet.allow };
     if (request.secrets !== undefined) body.secrets = request.secrets;
+    if (request.fixedAddress) body.fixed_address = true;
     const res = await this.call({
       method: "POST",
       path: "/sandboxes",
