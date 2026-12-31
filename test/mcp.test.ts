@@ -114,9 +114,9 @@ describe("the sandbox MCP server", () => {
     const c = connect(api);
     const tools = (await c.call("tools/list")).result.tools as { name: string; description: string; inputSchema: any; annotations: any }[];
     assert.deepEqual(tools.map((t) => t.name), [
-      "sandbox_templates", "sandbox_create", "sandbox_status", "sandbox_list", "sandbox_exec", "sandbox_run_code",
+      "sandbox_templates", "sandbox_build_template", "sandbox_secrets", "sandbox_volumes", "sandbox_create_volume", "sandbox_create", "sandbox_status", "sandbox_list", "sandbox_exec", "sandbox_run_code",
       "sandbox_screenshot", "sandbox_write_file", "sandbox_read_file", "sandbox_list_files", "sandbox_upload", "sandbox_download",
-      "sandbox_set_timeout", "sandbox_set_internet", "sandbox_end",
+      "sandbox_set_timeout", "sandbox_set_internet", "sandbox_preview", "sandbox_close_preview", "sandbox_pause", "sandbox_resume", "sandbox_end",
     ]);
     for (const t of tools) {
       assert.ok(t.description.length > 20, t.name);
@@ -190,6 +190,23 @@ describe("the sandbox MCP server", () => {
     const late = await c.tool("sandbox_exec", { sandbox_id: sid, command: "true" });
     assert.equal(late.isError, true);
     assert.match(late.text, /has ended \(gone\)\. This sandbox has ended/);
+    await c.close();
+  });
+
+  it("tells the agent what credits a sandbox needs, what else would do, and where to add them", async () => {
+    const c = connect(api);
+    fake.failNext.push({
+      path: /^\/sandboxes$/, status: 402, times: 1,
+      body: {
+        code: "no_credits",
+        error: "this sandbox could cost up to 240 credits (an hour at 4 a minute), and your account has 100: add credits on the dashboard's Credits page, give it a shorter timeout_seconds, or end another sandbox",
+        balance: 100, needed: 240, add_credits_url: "https://dash.example/credits",
+      },
+    });
+    const short = await c.tool("sandbox_create", { template: "python", timeout_seconds: 3600 });
+    assert.equal(short.isError, true);
+    assert.match(short.text, /could cost up to 240 credits .*a shorter timeout_seconds.* \(no_credits\)\. Credits are added at https:\/\/dash\.example\/credits\.$/);
+    assert.doesNotMatch(short.text, /no credits left/, "the account may have some: just not enough for this");
     await c.close();
   });
 
@@ -298,7 +315,8 @@ describe("the sandbox MCP server", () => {
     const cases: [string, Record<string, unknown>, RegExp][] = [
       ["sandbox_exec", { command: "ls" }, /sandbox_id is needed/],
       ["sandbox_exec", { sandbox_id: "sbx_1", command: 5 }, /command must be a string/],
-      ["sandbox_create", { template: "rust" }, /template must be one of python, node, base/],
+      ["sandbox_create", { template: "rust" }, /template is base, python, node or browser \(invalid_request, template\)/],
+      ["sandbox_build_template", { name: "web" }, /dockerfile is needed/],
       ["sandbox_create", { memory_mb: 300 }, /memory_mb must be one of 512, 1024, 2048, 4096/],
       ["sandbox_create", { timeout_seconds: 5 }, /at least 10/],
       ["sandbox_create", { template: "python", image: "golang:1.24" }, /template or image, not both/],
@@ -347,6 +365,136 @@ describe("the sandbox MCP server", () => {
     assert.equal(fake.boxes.get(a)?.data.end_reason, "deleted");
     assert.equal(fake.boxes.get(other.id)?.data.state, "running", "one it only used stays");
     await other.kill();
+  });
+
+  it("pauses a sandbox, keeps it when the agent goes away, and resumes it", async () => {
+    const c = connect(api);
+    const sid = sbxId((await c.tool("sandbox_create", { on_timeout: "pause", timeout_seconds: 86400 })).text);
+    assert.equal(fake.creates.at(-1)?.body.on_timeout, "pause");
+    assert.equal(fake.creates.at(-1)?.body.timeout_seconds, 86400);
+    const paused = await c.tool("sandbox_pause", { sandbox_id: sid });
+    assert.match(paused.text, /is paused \(520 MB of memory saved\): sandbox_resume/);
+    const exec = await c.tool("sandbox_exec", { sandbox_id: sid, command: "true" });
+    assert.equal(exec.isError, true);
+    assert.match(exec.text, /\(paused\)\. It is paused: resume it with sandbox_resume/);
+    assert.match((await c.tool("sandbox_list", {})).text, new RegExp(`${sid}.*paused`));
+    await c.close();
+    assert.equal(fake.boxes.get(sid)?.data.state, "paused", "a paused sandbox stays when the agent goes");
+
+    const again = connect(api);
+    const resumed = await again.tool("sandbox_resume", { sandbox_id: sid, timeout_seconds: 600 });
+    assert.match(resumed.text, /is running[\s\S]*carried on where it was paused/);
+    assert.equal(fake.boxes.get(sid)?.data.timeout_seconds, 600);
+    await again.close();
+    assert.equal(fake.boxes.get(sid)?.data.state, "ended", "resumed, it ends with the server again");
+  });
+
+  it("shares a port as a link the person can open, and stops", async () => {
+    const c = connect(api);
+    const sid = sbxId((await c.tool("sandbox_create", { template: "node" })).text);
+    const shared = await c.tool("sandbox_preview", { sandbox_id: sid, port: 5173, dev: true });
+    assert.match(shared.text, /^Port 5173 of sbx_\S+ is at https:\/\/5173-sbx[a-z0-9]+\.preview\.test\/ \(as a dev server/);
+    assert.equal(fake.boxes.get(sid)?.data.previews?.[0]?.dev, true);
+    assert.match((await c.tool("sandbox_status", { sandbox_id: sid })).text, /Shared ports: 5173 at https:\/\/5173-sbx/);
+    const bad = await c.tool("sandbox_preview", { sandbox_id: sid, port: 70000 });
+    assert.equal(bad.isError, true);
+    assert.equal((await c.tool("sandbox_close_preview", { sandbox_id: sid, port: 5173 })).text, `Port 5173 of ${sid} is no longer shared.`);
+    assert.deepEqual(fake.boxes.get(sid)?.data.previews, []);
+    await c.close();
+  });
+
+  it("names the person's API keys, and starts a sandbox with one", async () => {
+    const c = connect(api);
+    assert.match((await c.tool("sandbox_secrets", {})).text, /keeps no API keys/);
+    await api.secrets.set("OPENAI_API_KEY", { value: "sk-x", hosts: ["api.openai.com"] });
+    const list = await c.tool("sandbox_secrets", {});
+    assert.equal(list.text, "- OPENAI_API_KEY: for api.openai.com");
+    assert.equal(list.text.includes("sk-x"), false);
+    const made = await c.tool("sandbox_create", { template: "python", secrets: ["OPENAI_API_KEY"] });
+    assert.match(made.text, /API keys: OPENAI_API_KEY/);
+    assert.doesNotMatch(made.text, /no internet/);
+    assert.deepEqual(fake.creates.at(-1)?.body.secrets, ["OPENAI_API_KEY"]);
+    await c.close();
+    await api.secrets.delete("OPENAI_API_KEY");
+  });
+
+  it("makes a volume, and keeps its files from one sandbox to the next", async () => {
+    const c = connect(api);
+    assert.match((await c.tool("sandbox_volumes", {})).text, /keeps no volumes/);
+    const made = await c.tool("sandbox_create_volume", { name: "work", size_gb: 3 });
+    assert.equal(made.isError, false, made.text);
+    assert.match(made.text, /- work \(3 GB\): new/);
+    assert.match(made.text, /\{"\/data": "work"\}/);
+
+    const first = await c.tool("sandbox_create", { template: "python", volumes: { "/data": "work" } });
+    assert.match(first.text, /Volumes: work at \/data/);
+    assert.deepEqual(fake.creates.at(-1)?.body.volumes, [{ name: "work", path: "/data" }]);
+    const sid = sbxId(first.text);
+    assert.match((await c.tool("sandbox_volumes", {})).text, new RegExp(`- work \\(3 GB\\): in the sandbox ${sid}`));
+    const busy = await c.tool("sandbox_create", { template: "python", volumes: { "/data": "work" } });
+    assert.equal(busy.isError, true);
+    assert.match(busy.text, /in use by the sandbox .*End the sandbox that has it/);
+    assert.equal((await c.tool("sandbox_write_file", { sandbox_id: sid, path: "/data/a.txt", content: "kept" })).isError, false);
+    await c.tool("sandbox_end", { sandbox_id: sid });
+
+    const next = await c.tool("sandbox_create", { template: "python", volumes: { "/data": "work" } });
+    const nid = sbxId(next.text);
+    assert.equal((await c.tool("sandbox_read_file", { sandbox_id: nid, path: "/data/a.txt" })).text, "kept");
+    await c.tool("sandbox_end", { sandbox_id: nid });
+    const unknown = await c.tool("sandbox_create", { template: "python", volumes: { "/data": "nope" } });
+    assert.match(unknown.text, /Make it with sandbox_create_volume/);
+    assert.match((await c.tool("sandbox_create", { volumes: ["/data"] })).text, /volumes must be an object of strings/);
+    await c.close();
+    await api.volumes.delete("work");
+  });
+
+  it("starts a sandbox that starts again elsewhere if its machine dies, and says it", async () => {
+    const c = connect(api);
+    const made = await c.tool("sandbox_create", { template: "python", on_machine_loss: "restart" });
+    assert.match(made.text, /If its machine goes offline it starts again on another one/);
+    assert.equal(fake.creates.at(-1)?.body.on_machine_loss, "restart");
+    const plain = await c.tool("sandbox_create", { template: "python" });
+    assert.doesNotMatch(plain.text, /starts again on another/);
+    assert.equal("on_machine_loss" in (fake.creates.at(-1)?.body ?? {}), false);
+    await c.close();
+  });
+
+  it("starts a sandbox with a fixed outgoing address, and says it", async () => {
+    const c = connect(api);
+    const made = await c.tool("sandbox_create", { template: "python", internet: ["api.stripe.com"], fixed_address: true });
+    assert.match(made.text, /Outgoing address: 203\.0\.113\.7/);
+    assert.equal(fake.creates.at(-1)?.body.fixed_address, true);
+    await c.close();
+  });
+
+  it("builds a template from a Dockerfile, says why a build failed, and starts sandboxes from it", async () => {
+    const c = connect(api);
+    const dockerfile = "FROM docker.io/library/node:22-slim\nCOPY server.js /srv/\n";
+    const built = await c.tool("sandbox_build_template", { name: "web", dockerfile, files: { "server.js": "// hi\n" }, start: "node /srv/server.js", wait_seconds: 30 });
+    assert.equal(built.isError, false, built.text);
+    assert.match(built.text, /version 1 is built\. Start sandboxes from it with sandbox_create's template web/);
+    assert.deepEqual(fake.templates.get("web")?.view.files, { "server.js": "// hi\n" });
+    assert.match((await c.tool("sandbox_templates")).text, /- web \(the person's, ready, version 1\): from a Dockerfile \(FROM docker\.io\/library\/node:22-slim; 512 MB/);
+    const made = await c.tool("sandbox_create", { template: "web" });
+    assert.match(made.text, /is running/);
+    assert.equal(fake.creates.at(-1)?.body.template, "web");
+
+    const failed = await c.tool("sandbox_build_template", { name: "web", dockerfile: dockerfile + "RUN fail\n", wait_seconds: 30 });
+    assert.match(failed.text, /version 2 failed to build: its build failed: RUN exited with 1\. Fix the Dockerfile/);
+    assert.match(failed.text, /Sandboxes start from its version 1/);
+    assert.match(failed.text, /--- the end of its build's output ---\nSTEP 2\/2: RUN fail/);
+    const pinned = await c.tool("sandbox_create", { template: "web:2" });
+    assert.equal(pinned.isError, true);
+    assert.match(pinned.text, /isn't built \(not_ready\)$/);
+
+    const waiting = await c.tool("sandbox_build_template", { name: "web", dockerfile, wait_seconds: 0 });
+    assert.match(waiting.text, /version 3 is still building \(queued, 0%\)\. Call sandbox_templates with name web/);
+    const again = await c.tool("sandbox_build_template", { name: "web", dockerfile, wait_seconds: 0 });
+    assert.equal(again.isError, true);
+    assert.match(again.text, /Wait for that build with sandbox_templates's name/);
+    assert.match((await c.tool("sandbox_templates", { name: "web", wait_seconds: 30 })).text, /version 3 is built/);
+    await c.close();
+    await api.deleteTemplate("web");
   });
 
   it("says to set the key when it has none", async () => {

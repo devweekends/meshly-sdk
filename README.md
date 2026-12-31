@@ -109,11 +109,11 @@ A WebSocket with binary messages: one type byte, then the payload. The same fram
 |---|---|---|
 | 0 | both | UTF-8 bytes typed or printed |
 | 1 | browser to machine | JSON `{"cols": N, "rows": N}` |
-| 3 | machine to browser | JSON `{"code": N}`; the shell ended |
+| 3 | machine to browser | JSON `{"code": N}`; the shell ended. Code -1 with a `reason` when something else ended it: the platform restarting, or a sandbox's end |
 
 ## Agent sandboxes
 
-`Sandboxes` is the client of the sandbox API ([`contracts/sandbox-api.yaml`](https://github.com/devweekends/meshly-control-plane/blob/main/contracts/sandbox-api.yaml) in meshly-control-plane): throw-away Linux microVMs for AI agents and scripts, with no internet unless you name the websites they may reach. Make a sandbox key (`sbk_...`) on the dashboard's Sandboxes page, which also shows the API's address. Keep the key on your server.
+`Sandboxes` is the client of the sandbox API ([`contracts/sandbox-api.yaml`](https://github.com/devweekends/meshly-control-plane/blob/main/contracts/sandbox-api.yaml) in meshly-control-plane): throw-away Linux microVMs for AI agents and scripts, with no internet unless you name the websites they may reach. Make a sandbox key (`sbk_...`) on the dashboard's Sandboxes page, which also shows the API's address. Keep the key on your server. For Python, the same client is in [`python/`](python).
 
 ```ts
 import { Sandboxes, SandboxError } from "@community-cloud/labs";
@@ -138,11 +138,40 @@ try {
 }
 ```
 
-- `create` takes `template` (`base`, `python`, `node`, `browser`) or a custom `image` with `packages` and `build`; `memoryMb` (512 to 4096; the template's by default, 512, or 2048 for `browser`, which needs 1024 or more), `cpus` (1 or 2; 2 for `browser`), `timeoutSeconds` (10 to 3600, default 300), `metadata` and `internet`. It sends an idempotency key, so a create tried again after a lost connection makes one sandbox. `{ wait: false }` answers while it still starts.
+- `create` takes `template` (`base`, `python`, `node`, `browser`, or one of yours by name) or a custom `image` with `packages` and `build`; `memoryMb` (512 to 4096; the template's by default, 512, or 2048 for `browser`, which needs 1024 or more), `cpus` (1 or 2; 2 for `browser`), `timeoutSeconds` (10 to 86400, default 300), `onTimeout` (`"end"`, the default, or `"pause"`), `metadata` and `internet`. It sends an idempotency key, so a create tried again after a lost connection makes one sandbox. `{ wait: false }` answers while it still starts. When the wait stops early (it doesn't start within `waitTimeoutMs`, or its `signal` aborts), the sandbox is ended, so nothing runs with nobody holding it.
 - `exec` runs a string with `bash -c`, or an array as a program and its arguments, with `cwd`, `env`, `stdin`, `timeoutSeconds` and `user`. It is never tried again on its own, since the command may already have run.
 - `files.write`, `read`, `readText` and `list`; a relative path is under `/work`.
 - `setTimeout(seconds)`, `setInternet(allow)`, `refresh()`, `kill()`; `sandboxes.get(id)`, `list()`, `templates()`.
+- `pause()` saves its memory and its disk on its machine and switches it off; `resume({ timeoutSeconds })` carries on where it was, with the programs it ran ([decision 0061](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0061-pause-and-resume-sandboxes.md)). A paused sandbox costs no CPU or memory; the memory it saved (`data.paused_mb`) is billed as a snapshot, and it ends after 7 days paused. Calls to it fail with 409 `paused`. `resume` waits while its machine still saves it, and fails with `unavailable` (machine offline) or `no_capacity` (machine full): try again later.
+- `preview(port, { dev, allow })` shares a port: it answers `{ port, url }`, a link that anyone with it can open while the sandbox runs, to see the website or app a program in the sandbox serves there (start it first, listening on 0.0.0.0 or localhost) ([decision 0062](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0062-sandbox-preview-links.md)). `dev: true` for a Vite or webpack dev server that answers only localhost. Sharing a shared port keeps its link. `previews()` lists them and `closePreview(port)` takes a link away at once. A paused sandbox keeps its links; they stop working when it ends. Where the platform or the machine can't carry previews, it fails with `not_supported`.
+- `sandboxes.secrets.set(name, { value, hosts })` keeps an API key for your sandboxes, with the websites it is for (`hosts: ["api.openai.com"]`); `create({ secrets: [name] })` gives a sandbox the key's variable with a placeholder in it, and its machine puts the real key in the requests to those websites, so code in the sandbox uses a key it never sees ([decision 0063](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0063-sandbox-api-keys.md)). The same name again changes the value, the websites or both, and running sandboxes use the new value within seconds. `secrets.list()` answers names and websites, never values; `secrets.delete(name)` stops it. Keys need the internet, so the sandbox reaches their websites without listing them. Set keys from your own code, never from a prompt.
+- `create({ fixedAddress: true })` sends the sandbox's internet out from its owner's gateway, so websites always see one address, `sb.data.outgoing_address`, wherever it runs ([decision 0064](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0064-sandbox-fixed-outgoing-address.md)): for an API that lets in only addresses it knows. With the gateway out of reach it has no internet, never its machine's. Without a gateway running, `create` fails with 409 (field `fixed_address`).
+- `sandboxes.buildTemplate(name, { dockerfile, files, start, ready, memoryMb, cpus })` keeps a template of yours made from a Dockerfile, a new version each time, and waits while a machine builds it, which takes minutes ([decision 0065](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0065-sandbox-templates-from-a-dockerfile.md)). `files` are text files beside the Dockerfile, by path, for its `COPY` lines; `start` is a program started before the template is saved, so each sandbox starts with it running, and `ready` a command tried each second until it succeeds. Then `create({ template: name })` starts one in about a second (`"name:3"` for one version). A failed build throws `TemplateBuildError`, with `log`, the end of its output; the version before stays in use. `{ wait: false }` answers while it builds; `getTemplate(name)` shows it with its Dockerfile, output and versions, and `deleteTemplate(name)` deletes it. Each `FROM` needs a pinned tag and the image needs bash; its `ENV` is kept, its `CMD` and `ENTRYPOINT` are not.
+
+  ```ts
+  await sandboxes.buildTemplate("api-server", {
+    dockerfile: "FROM docker.io/library/python:3.12-slim\nRUN pip install fastapi==0.115.6 uvicorn==0.34.0\nCOPY main.py /srv/main.py\n",
+    files: { "main.py": "from fastapi import FastAPI\napp = FastAPI()\n" },
+    start: "cd /srv && uvicorn main:app --port 8000",
+    ready: "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/docs')\"",
+  });
+  const sb = await sandboxes.create({ template: "api-server" }); // the server already runs
+  ```
+- `sandboxes.volumes.create(name, { sizeGb })` makes a volume, an empty disk of 1 to 20 GB (5 by default) that outlives sandboxes ([decision 0066](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0066-sandbox-volumes.md)); `create({ volumes: { "/data": name } })` gives a sandbox it at `/data` (at most 2), and what it writes there is there for the next sandbox made with it. A volume is in one sandbox at a time (409 `conflict` while one that starts, runs or is paused has it), and stays on the machine of its first sandbox, so its sandboxes run there (503 `no_capacity` while it is offline or full). `volumes.list()` and `volumes.get(name)` answer its `state` (`new`, `ready` or `in_use` with its `sandbox`); `volumes.delete(name)` deletes it and what it holds, once no sandbox has it. On a community machine it is billed as storage for its size. When the platform keeps copies, a copy of it leaves its machine about once a minute (`copied_at`), and if that machine is offline for 5 minutes the volume moves to another as that copy left it ([decision 0067](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0067-surviving-a-dead-machine.md)).
+
+  ```ts
+  await sandboxes.volumes.create("my-project", { sizeGb: 5 }); // once
+  const sb = await sandboxes.create({ template: "node", volumes: { "/work/app": "my-project" }, internet: { allow: ["github.com"] } });
+  await sb.exec("test -d .git || git clone https://github.com/me/app .", { cwd: "/work/app" }); // the next sandbox finds it there
+  ```
+- `create({ onMachineLoss: "restart" })` starts the sandbox again on another machine if its own dies (offline for 2 minutes), at most 3 times ([decision 0067](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0067-surviving-a-dead-machine.md)): from its template, with the same id, links, secrets and volumes, the volumes as their newest copy left them. What it had in memory and outside its volumes is lost, so use it for work that keeps its state in a volume and can start over. `sandbox.data.restarts` counts the times. Without copies on the platform, `create` fails with 503 `no_capacity`.
+
+  ```ts
+  const sb = await sandboxes.create({ template: "python", volumes: { "/work": "my-project" }, onMachineLoss: "restart" });
+  ```
+- `terminal({ cols, rows })` answers `{ url, expiresAt }`: a `wss://` address of a root shell in the sandbox, which works once, within a minute ([decision 0053](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0053-sandbox-terminal.md)). Its messages are [the terminal's](#the-terminal). It needs no key, so a browser can open it (xterm.js, as the dashboard does): hand it only to someone who may use the sandbox. Closing it ends the shell, not the sandbox.
 - Every failure is a `SandboxError` with the HTTP `status` (0 when there was no answer), a `code` such as `no_capacity`, `no_credits` or `gone`, and the `field` at fault.
+- On a community machine a sandbox holds credits for its whole `timeoutSeconds` when it starts, on top of the time left on the account's other sandboxes ([decision 0052](https://github.com/devweekends/meshly-control-plane/blob/main/docs/decisions/0052-real-billing.md)). When they aren't there, `create` (and `setTimeout`) fails with 402 `no_credits`, and the error carries the account's `balance`, the credits it `needed` and `addCreditsUrl`, the dashboard page that adds them. A shorter time limit may start where a long one can't.
 
 ### The internet and the browser
 
@@ -175,14 +204,18 @@ await web.kill();
 [`mcp/`](mcp/) is an MCP server over the same API: an agent that speaks the Model Context Protocol, such as Claude Code, gets tools to start sandboxes, run commands and code in them, move files between them and your computer, and end them. It is this SDK and Node 22.18 or later, nothing to install. Add it to Claude Code with your sandbox key:
 
 ```bash
-claude mcp add meshly-sandboxes --scope user --env MESHLY_SANDBOX_KEY=sbk_... -- node /path/to/labs-js/mcp/main.ts
+claude mcp add meshly-sandboxes --scope user --env MESHLY_SANDBOX_KEY=sbk_... -- node /path/to/meshly-sdk/mcp/main.ts
 ```
 
-Then ask the agent for work that needs a computer, for example "In a Meshly sandbox, make 1,000 rows of sample sales data, chart the sales per month with pandas and download the chart", or "Start a Meshly browser sandbox that may reach example.com, take a screenshot of https://example.com and tell me what it shows". Its tools: `sandbox_templates`, `sandbox_create`, `sandbox_status`, `sandbox_list`, `sandbox_exec`, `sandbox_run_code`, `sandbox_screenshot`, `sandbox_write_file`, `sandbox_read_file`, `sandbox_list_files`, `sandbox_upload`, `sandbox_download`, `sandbox_set_timeout`, `sandbox_set_internet` and `sandbox_end`.
+Then ask the agent for work that needs a computer, for example "In a Meshly sandbox, make 1,000 rows of sample sales data, chart the sales per month with pandas and download the chart", or "Start a Meshly browser sandbox that may reach example.com, take a screenshot of https://example.com and tell me what it shows". Its tools: `sandbox_templates`, `sandbox_build_template`, `sandbox_secrets`, `sandbox_create`, `sandbox_status`, `sandbox_list`, `sandbox_exec`, `sandbox_run_code`, `sandbox_screenshot`, `sandbox_write_file`, `sandbox_read_file`, `sandbox_list_files`, `sandbox_upload`, `sandbox_download`, `sandbox_set_timeout`, `sandbox_set_internet`, `sandbox_preview`, `sandbox_close_preview`, `sandbox_pause`, `sandbox_resume` and `sandbox_end`. Ask it to build a small website in a sandbox and show it to you: it starts the site there and gives you a preview link.
 
 - `sandbox_screenshot` opens a page in a browser sandbox (a website it may reach, `http://localhost:PORT` in the sandbox, or an HTML file in it) and answers the picture, so the agent sees it. The picture stays in the sandbox too.
 - `sandbox_create`'s `internet` and `sandbox_set_internet` name the websites a sandbox may reach; without them it has none.
-- A sandbox it starts lives 10 minutes unless it asks for longer, and ends when the agent goes away (the server's input closes).
+- `sandbox_secrets` lists the API keys the person keeps (names and websites), and `sandbox_create`'s `secrets` gives a sandbox some: its code calls the API with the variable as it is, and the key is added on the way out. There is no tool to add a key, so keys never pass through the agent: the person adds them on the dashboard's Sandboxes page (**Secrets**).
+- `sandbox_create`'s `fixed_address` sends the sandbox's internet out from the person's gateway, and its answer says the address websites see: ask for it when an API lets in only addresses it knows.
+- `sandbox_create_volume` makes a volume of the person's, and `sandbox_create`'s `volumes` (`{"/data": "my-project"}`) gives a sandbox it: what the agent keeps there is there for its next sandbox. `sandbox_volumes` lists them. There is no tool to delete one: the person does that on the dashboard (**Volumes**).
+- `sandbox_build_template` makes a template of the person's from a Dockerfile and waits for its build (up to 10 minutes; `sandbox_templates` with its name waits longer). A failed build's answer has its error and the end of its output, so the agent can fix the Dockerfile and try again. `sandbox_create` then takes the template's name.
+- A sandbox it starts lives 10 minutes unless it asks for longer, and ends when the agent goes away (the server's input closes), unless the agent paused it with `sandbox_pause`: that one is kept for `sandbox_resume` later, up to 7 days.
 - Long output is cut to its start and end; `sandbox_read_file` says when a file is binary, for `sandbox_download`.
 - `MESHLY_SANDBOX_URL` points it at another API than `https://meshlycloud.com/sandbox/v1`.
 - It speaks MCP's stdio transport itself (JSON-RPC, tools only), so it adds no npm package.

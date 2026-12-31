@@ -21,18 +21,26 @@ export type {
   SessionView,
   StepResult,
 } from "./edorax.ts";
-export { Sandbox, SandboxError, SandboxFiles, Sandboxes } from "./sandbox.ts";
+export { Sandbox, SandboxError, SandboxFiles, Sandboxes, SandboxSecrets, SandboxVolumes, TemplateBuildError } from "./sandbox.ts";
 export type {
   CreateOptions,
   CreateSandboxRequest,
   ExecOptions as SandboxExecOptions,
   ExecResult as SandboxExecResult,
   FileEntry,
+  PreviewOptions,
   SandboxData,
   SandboxErrorCode,
   SandboxesOptions,
   SandboxInternet,
+  SandboxPreview,
+  SandboxSecret,
   SandboxState,
   SandboxTemplate,
   SandboxTemplateName,
+  SandboxVolume,
+  SandboxTerminal,
+  BuildTemplateRequest,
+  TemplateVersion,
+  YourTemplate,
 } from "./sandbox.ts";

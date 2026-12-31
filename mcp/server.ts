@@ -15,7 +15,7 @@ import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { SandboxError } from "../src/index.ts";
-import type { Sandbox, SandboxData, Sandboxes, SandboxTemplateName } from "../src/index.ts";
+import type { Sandbox, SandboxData, Sandboxes, SandboxTemplateName, SandboxVolume, YourTemplate } from "../src/index.ts";
 
 export const SERVER_NAME = "meshly-sandboxes";
 const VERSION = "0.1.0";
@@ -26,15 +26,26 @@ export const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 /** What the agent is told about the tools when it connects. */
 const INSTRUCTIONS = `Meshly sandboxes are throw-away Linux computers (microVMs) for running code and commands away from this computer.
 Start one with sandbox_create. The templates are python (Python 3.12 with numpy, pandas, matplotlib, seaborn, scipy, scikit-learn, requests, pillow, openpyxl, beautifulsoup4, sympy), node (Node.js 22 with npm, TypeScript, tsx), base (Ubuntu 24.04 with bash, Python 3, git, curl, jq, sqlite3) and browser (Chromium with Playwright for Python).
+For a project that needs its own setup, sandbox_build_template makes a template of the person's from a Dockerfile (once, taking minutes); sandboxes then start from it in a second with sandbox_create's template set to its name.
 Run shell commands with sandbox_exec, or a whole script with sandbox_run_code. Commands run as root in /work.
 A sandbox has no internet unless sandbox_create's internet names the websites it may reach: pypi.org, *.github.com (its subdomains) or * for every website. Change them on a running sandbox with sandbox_set_internet. Without them, pip install, npm install and downloads fail: use what its template has, or make a custom one with sandbox_create's image and packages (installed once, with internet, when the template is made).
+For an API that needs a key (OpenAI, Anthropic, GitHub...), never ask for the key or put it in a sandbox: the person keeps it with Meshly (the dashboard's Sandboxes page), and sandbox_create's secrets names it. The sandbox's programs then find a placeholder in that variable (OPENAI_API_KEY, say), and their HTTPS calls to the key's websites carry the real key. sandbox_secrets lists the keys the person keeps.
 To see a web page, start a browser sandbox and call sandbox_screenshot with its address: a website the sandbox may reach, a server running in the sandbox (http://localhost:8000) or an HTML file in it. It answers the picture. To click, type or read a page, run a Playwright for Python script in the browser sandbox with sandbox_run_code.
+To show the person a website or app that runs in a sandbox, start its server in the background with its output going to a file (for example: nohup python3 -m http.server 8000 > /tmp/web.log 2>&1 &), then call sandbox_preview with its port: it answers a link anyone can open in a browser while the sandbox runs.
 Move files from and to this computer with sandbox_upload and sandbox_download, or write and read text files with sandbox_write_file and sandbox_read_file.
-Every minute a sandbox runs costs credits: end it with sandbox_end when the task is done. It also ends when its time runs out (sandbox_create's timeout_seconds, changed with sandbox_set_timeout) and when this server stops.`;
+Every minute a sandbox runs costs credits: end it with sandbox_end when the task is done. It also ends when its time runs out (sandbox_create's timeout_seconds, changed with sandbox_set_timeout) and when this server stops.
+To keep a sandbox for later without paying for its CPUs, pause it with sandbox_pause: its machine saves it, and sandbox_resume carries on where it was, with the programs it ran, even after this server restarts. A paused sandbox is kept 7 days.
+A sandbox's files go when it ends. To keep some for later sandboxes (a project, a database, downloaded models), put them on one of the person's volumes: sandbox_create_volume makes one (once), and sandbox_create's volumes puts it at a folder, such as /data. What sandboxes write in that folder is kept for the next sandbox made with the volume. sandbox_volumes lists the person's volumes. A volume is in one sandbox at a time. Its machine copies it off about every minute: if that machine dies, the volume moves to another as its newest copy left it.
+
+A sandbox runs on someone's machine, which can go offline. For long work give sandbox_create on_machine_loss "restart": it then starts again on another machine (from its template; its volumes as their newest copies left them; what was in memory or outside its volumes is gone). Its state goes back to starting meanwhile: wait with sandbox_status, then carry on from what is on its volumes.`;
 
 const DEFAULT_TIMEOUT = 600; // a sandbox's life, in seconds, unless the agent asks otherwise
 const CREATE_WAIT_MS = 120_000; // how long sandbox_create waits for it to run
 const MAX_STATUS_WAIT = 300;
+const BUILD_WAIT = 600; // how long sandbox_build_template waits for its build, unless asked otherwise
+const MAX_BUILD_WAIT = 1800;
+const MAX_BUILD_LOG = 3000; // the end of a build's output an answer shows
+const BUILD_POLL_MS = 2000; // how often a build is looked at
 const MAX_STDOUT = 20_000; // characters of a command's output given back to the agent
 const MAX_STDERR = 10_000;
 const MAX_READ = 50_000;
@@ -143,14 +154,117 @@ const TOOLS: Tool[] = [
   {
     name: "sandbox_templates",
     title: "List sandbox templates",
-    description: "Lists the built-in templates a sandbox can start from, with what each has installed.",
+    description:
+      "Lists the templates a sandbox can start from: the built-in ones, with what each has installed, then the person's own (made with sandbox_build_template), with their state. " +
+      "With name, says how one of the person's is: its versions, and its newest build's error and output; with wait_seconds, waits that long for a build to finish.",
+    properties: {
+      name: { type: "string", description: "One of the person's templates, to see in full." },
+      wait_seconds: { type: "integer", minimum: 0, maximum: MAX_BUILD_WAIT, description: "With name: wait up to this long for its build to finish. Default 0." },
+    },
+    required: [],
+    annotations: { readOnlyHint: true, openWorldHint: true },
+    async run(a, s, signal) {
+      const name = str(a, "name");
+      if (name) return describeTemplate(await waitForBuild(s.sdk(), await s.sdk().getTemplate(name), (num(a, "wait_seconds") ?? 0) * 1000, signal));
+      const ts = await s.sdk().templates();
+      const sized = (t: { memory_mb?: number; cpus?: number }) => (t.memory_mb ? `; ${t.memory_mb} MB and ${t.cpus} CPU${t.cpus === 1 ? "" : "s"} unless asked otherwise` : "");
+      const line = (t: (typeof ts)[number]) => {
+        if (t.kind !== "yours") return `- ${t.name}: ${t.description} (${t.image}${sized(t)})`;
+        const state = t.version ? `ready, version ${t.version}` : t.state;
+        const newer = t.version && t.latest.version !== t.version ? `; its version ${t.latest.version} is ${t.latest.state}` : "";
+        return `- ${t.name} (the person's, ${state}${newer}): ${t.description || "from a Dockerfile"} (FROM ${t.image}${sized(t)})`;
+      };
+      return ts.map(line).join("\n") || "No templates.";
+    },
+  },
+  {
+    name: "sandbox_build_template",
+    title: "Build a template from a Dockerfile",
+    description:
+      "Makes a template of the person's from a Dockerfile, or a new version of one, and waits for its build (minutes: a machine builds the image, boots it and saves it). " +
+      "Sandboxes then start from it in about a second: sandbox_create with template set to its name. Its RUN lines have the internet; its sandboxes have only what sandbox_create gives them. " +
+      "Each FROM needs a pinned tag (python:3.12-slim, not python or :latest) and the image needs bash. Its ENV is kept; its CMD, ENTRYPOINT, USER and WORKDIR are not: use start for a program that should be running. " +
+      "If the build fails, the answer has its error and the end of its output; the version before, if any, stays in use.",
+    properties: {
+      name: { type: "string", description: "Its name: lower-case letters, digits and -, starting with a letter, at most 40 (my-app)." },
+      dockerfile: { type: "string", description: "The Dockerfile's text." },
+      files: {
+        type: "object",
+        additionalProperties: { type: "string" },
+        description: "Text files beside the Dockerfile for its COPY and ADD lines, by path (app/main.py) to their text. At most 100, 1 MB in all.",
+      },
+      start: { type: "string", description: "A shell command started in the background (in /work) before the template is saved, so each sandbox starts with it running: a server, for example." },
+      ready: { type: "string", description: "A shell command tried each second (up to 2 minutes) before the template is saved, until it succeeds: curl -sf localhost:8000, for example." },
+      description: { type: "string", description: "What it has, in a few words." },
+      memory_mb: { type: "integer", enum: [512, 1024, 2048, 4096], description: "Its sandboxes' memory unless sandbox_create asks for another. Default 512." },
+      cpus: { type: "integer", enum: [1, 2], description: "Its sandboxes' CPUs unless sandbox_create asks for another. Default 1." },
+      wait_seconds: { type: "integer", minimum: 0, maximum: MAX_BUILD_WAIT, description: `How long to wait for its build. Default ${BUILD_WAIT}; sandbox_templates with its name waits more.` },
+    },
+    required: ["name", "dockerfile"],
+    annotations: { openWorldHint: true },
+    async run(a, s, signal) {
+      const sdk = s.sdk();
+      const t = await sdk.buildTemplate(
+        str(a, "name") ?? "",
+        {
+          dockerfile: str(a, "dockerfile") ?? "",
+          ...(a.files !== undefined ? { files: a.files as Record<string, string> } : {}),
+          ...(str(a, "start") !== undefined ? { start: str(a, "start") } : {}),
+          ...(str(a, "ready") !== undefined ? { ready: str(a, "ready") } : {}),
+          ...(str(a, "description") !== undefined ? { description: str(a, "description") } : {}),
+          ...(num(a, "memory_mb") !== undefined ? { memoryMb: num(a, "memory_mb") } : {}),
+          ...(num(a, "cpus") !== undefined ? { cpus: num(a, "cpus") } : {}),
+        },
+        { wait: false, signal },
+      );
+      return describeTemplate(await waitForBuild(sdk, t, (num(a, "wait_seconds") ?? BUILD_WAIT) * 1000, signal));
+    },
+  },
+  {
+    name: "sandbox_secrets",
+    title: "List API keys",
+    description:
+      "Lists the API keys the person keeps for sandboxes, by name, with the websites each is for; never their values. Name them in sandbox_create's secrets. " +
+      "The person adds keys on the dashboard's Sandboxes page.",
     properties: {},
     required: [],
     annotations: { readOnlyHint: true, openWorldHint: true },
     async run(_a, s) {
-      const ts = await s.sdk().templates();
-      const sized = (t: { memory_mb?: number; cpus?: number }) => (t.memory_mb ? `; ${t.memory_mb} MB and ${t.cpus} CPU${t.cpus === 1 ? "" : "s"} unless asked otherwise` : "");
-      return ts.map((t) => `- ${t.name}: ${t.description} (${t.image}${sized(t)})`).join("\n") || "No templates.";
+      const keys = await s.sdk().secrets.list();
+      if (!keys.length) return "The person keeps no API keys for sandboxes. They add them on the dashboard's Sandboxes page (Secrets).";
+      return keys.map((k) => `- ${k.name}: for ${k.hosts.join(", ")}`).join("\n");
+    },
+  },
+  {
+    name: "sandbox_volumes",
+    title: "List volumes",
+    description:
+      "Lists the person's volumes: disks that outlive sandboxes, by name, with their size and whether a sandbox has one now. Give them to sandbox_create's volumes. " +
+      "The person deletes volumes on the dashboard's Sandboxes page.",
+    properties: {},
+    required: [],
+    annotations: { readOnlyHint: true, openWorldHint: true },
+    async run(_a, s) {
+      const vols = await s.sdk().volumes.list();
+      if (!vols.length) return "The person keeps no volumes. Make one with sandbox_create_volume.";
+      return vols.map(describeVolume).join("\n");
+    },
+  },
+  {
+    name: "sandbox_create_volume",
+    title: "Make a volume",
+    description:
+      "Makes one of the person's volumes: an empty disk that outlives sandboxes. Give it to sandbox_create's volumes with a folder ({\"/data\": name}); what sandboxes write there is kept for the next one made with it. " +
+      "Make it once, then use it again: it is billed as storage while it is kept.",
+    properties: {
+      name: { type: "string", description: "Its name: lowercase letters, digits and dashes, starting with a letter, such as my-project." },
+      size_gb: { type: "integer", minimum: 1, maximum: 20, description: "Its size in GB. Default 5." },
+    },
+    required: ["name"],
+    annotations: { openWorldHint: true },
+    async run(a, s) {
+      const v = await s.sdk().volumes.create(str(a, "name") ?? "", num(a, "size_gb") !== undefined ? { sizeGb: num(a, "size_gb") } : {});
+      return `${describeVolume(v)}\nGive it to sandbox_create's volumes, with the folder it goes at: {"/data": "${v.name}"}.`;
     },
   },
   {
@@ -158,22 +272,55 @@ const TOOLS: Tool[] = [
     title: "Start a sandbox",
     description:
       "Starts a new sandbox (a throw-away Linux microVM, with no internet unless internet names websites) and waits until it runs, usually about a second. " +
-      "Give template for a built-in one, or image (and packages or build) for a custom one; a custom template's first start takes minutes, later ones a second. " +
+      "Give template for a built-in one or one of the person's (sandbox_build_template), or image (and packages or build) for a custom one; a custom template's first start takes minutes, later ones a second. " +
       "Answers its id, which the other tools take.",
     properties: {
-      template: { type: "string", enum: ["python", "node", "base", "browser"], description: "A built-in template; browser has Chromium and Playwright for Python. Default python, unless image is given." },
+      template: {
+        type: "string",
+        description:
+          "A built-in template (python, node, base, or browser, which has Chromium and Playwright for Python), or one of the person's by name (my-app, or my-app:3 for that version). Default python, unless image is given.",
+      },
       image: { type: "string", description: "A custom template: any container image with a tag, for example docker.io/library/golang:1.24. It needs bash." },
       packages: { type: "array", items: { type: "string" }, description: "A custom template: system packages installed into it (apt-get or dnf) when it is made." },
       build: { type: "string", description: "A custom template: a shell script run once, with internet, when it is made (for example pip install some-package)." },
       memory_mb: { type: "integer", enum: [512, 1024, 2048, 4096], description: "Memory. Default the template's: 512, and 2048 for browser (which needs 1024 or more)." },
       cpus: { type: "integer", enum: [1, 2], description: "CPUs. Default the template's: 1, and 2 for browser." },
-      timeout_seconds: { type: "integer", minimum: 10, maximum: 3600, description: `How long it lives, in seconds. Default ${DEFAULT_TIMEOUT}.` },
+      timeout_seconds: { type: "integer", minimum: 10, maximum: 86400, description: `How long it lives, in seconds. Default ${DEFAULT_TIMEOUT}.` },
+      on_timeout: {
+        type: "string",
+        enum: ["end", "pause"],
+        description: "What its time running out does: end it (the default), or pause it, so sandbox_resume carries on later.",
+      },
       internet: {
         type: "array",
         items: { type: "string" },
         description:
           "Websites it may reach, by name: pypi.org (that name only), *.github.com (its subdomains, not github.com itself) or * (every website); at most 100, no IP addresses. " +
           "Default none: no internet. Only machines whose owner allows it give sandboxes the internet.",
+      },
+      secrets: {
+        type: "array",
+        items: { type: "string" },
+        description:
+          "Names of API keys the person keeps (sandbox_secrets lists them), such as OPENAI_API_KEY. Its programs find a placeholder in each one's variable, and their HTTPS calls to the key's websites carry the real key; those websites are reachable without internet.",
+      },
+      fixed_address: {
+        type: "boolean",
+        description:
+          "Its internet leaves from one fixed address (its gateway's), wherever it runs: for an API or database that lets in only addresses it knows. The answer says the address. Default false.",
+      },
+      volumes: {
+        type: "object",
+        additionalProperties: { type: "string" },
+        description:
+          "The person's volumes it has, by folder: {\"/data\": \"my-project\"} (at most 2; sandbox_volumes lists them, sandbox_create_volume makes one). " +
+          "What it writes in that folder is kept for the next sandbox made with the volume. A volume is in one sandbox at a time.",
+      },
+      on_machine_loss: {
+        type: "string",
+        enum: ["fail", "restart"],
+        description:
+          "What its machine going offline does to it: it fails (the default), or it starts again on another machine (restart), from its template, with its volumes as their newest copies left them. For long work: keep what matters on a volume.",
       },
     },
     required: [],
@@ -190,8 +337,13 @@ const TOOLS: Tool[] = [
           ...(num(a, "memory_mb") !== undefined ? { memoryMb: num(a, "memory_mb") } : {}),
           ...(num(a, "cpus") !== undefined ? { cpus: num(a, "cpus") } : {}),
           timeoutSeconds: num(a, "timeout_seconds") ?? DEFAULT_TIMEOUT,
+          ...(str(a, "on_timeout") !== undefined ? { onTimeout: str(a, "on_timeout") as "end" | "pause" } : {}),
           metadata: { client: SERVER_NAME },
           ...(Array.isArray(a.internet) && a.internet.length ? { internet: { allow: a.internet as string[] } } : {}),
+          ...(Array.isArray(a.secrets) && a.secrets.length ? { secrets: a.secrets as string[] } : {}),
+          ...(a.fixed_address === true ? { fixedAddress: true } : {}),
+          ...(a.volumes && typeof a.volumes === "object" && Object.keys(a.volumes).length ? { volumes: a.volumes as Record<string, string> } : {}),
+          ...(str(a, "on_machine_loss") !== undefined ? { onMachineLoss: str(a, "on_machine_loss") as "fail" | "restart" } : {}),
         },
         { wait: false, signal },
       );
@@ -199,13 +351,13 @@ const TOOLS: Tool[] = [
       s.boxes.set(sb.id, sb);
       const started = await waitFor(sb, CREATE_WAIT_MS, signal);
       if (!started) return `${describe(sb.data)}\nIt is still starting (a custom template's first start makes the template). Call sandbox_status with wait_seconds to wait for it.`;
-      return `${describe(sb.data)}\nFiles go in /work.${sb.data.internet ? "" : " It has no internet."} End it with sandbox_end when you are done.`;
+      return `${describe(sb.data)}\nFiles go in /work.${sb.data.internet || sb.data.secrets?.length ? "" : " It has no internet."} End it with sandbox_end when you are done.`;
     },
   },
   {
     name: "sandbox_status",
     title: "Look at a sandbox",
-    description: "Says how a sandbox is: starting (and how far), running (and when it ends), ended or failed. With wait_seconds, waits that long for a starting one to run.",
+    description: "Says how a sandbox is: starting (and how far), running (and when it ends), pausing, paused, ended or failed. With wait_seconds, waits that long for a starting one to run.",
     properties: {
       sandbox_id: id,
       wait_seconds: { type: "integer", minimum: 0, maximum: MAX_STATUS_WAIT, description: "Wait up to this long for it to run. Default 0." },
@@ -223,13 +375,13 @@ const TOOLS: Tool[] = [
   {
     name: "sandbox_list",
     title: "List sandboxes",
-    description: "Lists your sandboxes that run or start; with all, also those that ended in the last 24 hours.",
+    description: "Lists your sandboxes that run, start or are paused; with all, also those that ended in the last 24 hours.",
     properties: { all: { type: "boolean", description: "Also those that ended. Default false." } },
     required: [],
     annotations: { readOnlyHint: true, openWorldHint: true },
     async run(a, s) {
       const list = await s.sdk().list({ all: a.all === true });
-      if (!list.length) return a.all === true ? "No sandboxes in the last 24 hours." : "No sandboxes run now.";
+      if (!list.length) return a.all === true ? "No sandboxes in the last 24 hours." : "No sandboxes run or are paused now.";
       return list.map((d) => describe(d).replace(/\n/g, "; ")).join("\n");
     },
   },
@@ -457,7 +609,7 @@ const TOOLS: Tool[] = [
     name: "sandbox_set_timeout",
     title: "Change a sandbox's time",
     description: "Changes when a running sandbox ends: timeout_seconds from now.",
-    properties: { sandbox_id: id, timeout_seconds: { type: "integer", minimum: 10, maximum: 3600, description: "Seconds from now." } },
+    properties: { sandbox_id: id, timeout_seconds: { type: "integer", minimum: 10, maximum: 86400, description: "Seconds from now." } },
     required: ["sandbox_id", "timeout_seconds"],
     annotations: { idempotentHint: true, openWorldHint: true },
     async run(a, s) {
@@ -481,6 +633,79 @@ const TOOLS: Tool[] = [
       const sb = await s.box(str(a, "sandbox_id") ?? "");
       const d = await sb.setInternet(a.allow as string[]);
       return d.internet ? describe(d) : `${describe(d)}\nIt has no internet now.`;
+    },
+  },
+  {
+    name: "sandbox_preview",
+    title: "Share a sandbox's port as a link",
+    description:
+      "Gives a port of a running sandbox a link that anyone can open in a browser: the website or web API a program in the sandbox serves on that port. " +
+      "Start the program first, in the background with its output going to a file, listening on 0.0.0.0 or localhost. Give the link to the person to show them. " +
+      "dev: true for a dev server (Vite, webpack) that answers only localhost. The link works while the sandbox runs and goes when it ends; " +
+      "sharing the port again keeps the same link. At most 10 ports per sandbox.",
+    properties: {
+      sandbox_id: id,
+      port: { type: "integer", minimum: 1, maximum: 65535, description: "The port the program listens on inside the sandbox." },
+      dev: { type: "boolean", description: "A dev server that answers only localhost (Vite, webpack). Default false." },
+    },
+    required: ["sandbox_id", "port"],
+    annotations: { idempotentHint: true, openWorldHint: true },
+    async run(a, s) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      const p = await sb.preview(num(a, "port") ?? 0, { dev: a.dev === true });
+      return `Port ${p.port} of ${sb.id} is at ${p.url}${p.dev ? " (as a dev server: it sees localhost)" : ""}\nAnyone with this link can open it while the sandbox runs. If the page says nothing answers, start the program on port ${p.port} first.`;
+    },
+  },
+  {
+    name: "sandbox_close_preview",
+    title: "Stop sharing a sandbox's port",
+    description: "Takes a port's link away: it stops working at once.",
+    properties: {
+      sandbox_id: id,
+      port: { type: "integer", minimum: 1, maximum: 65535, description: "The shared port." },
+    },
+    required: ["sandbox_id", "port"],
+    annotations: { idempotentHint: true, openWorldHint: true },
+    async run(a, s) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      await sb.closePreview(num(a, "port") ?? 0);
+      return `Port ${num(a, "port")} of ${sb.id} is no longer shared.`;
+    },
+  },
+  {
+    name: "sandbox_pause",
+    title: "Pause a sandbox",
+    description:
+      "Pauses a running sandbox: its machine saves its memory and disk and switches it off, so nothing in it runs and its CPUs cost nothing. " +
+      "sandbox_resume carries on where it was, with the programs it ran and its files. Its saved memory is billed as storage, and it is kept 7 days. " +
+      "A paused sandbox is not ended when this server stops: end it with sandbox_end once it is no longer needed.",
+    properties: { sandbox_id: id },
+    required: ["sandbox_id"],
+    annotations: { idempotentHint: true, openWorldHint: true },
+    async run(a, s, signal) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      const d = await sb.pause({ signal });
+      s.made.delete(sb.id); // kept on purpose: not ended when this server stops
+      return describe(d);
+    },
+  },
+  {
+    name: "sandbox_resume",
+    title: "Resume a sandbox",
+    description:
+      "Resumes a paused sandbox where it was, on the machine that keeps it, and waits until it runs, usually a few seconds. " +
+      "If that machine is offline or full, it says so: try again later.",
+    properties: {
+      sandbox_id: id,
+      timeout_seconds: { type: "integer", minimum: 10, maximum: 86400, description: "How long it lives from now, in seconds. Default the time it had." },
+    },
+    required: ["sandbox_id"],
+    annotations: { idempotentHint: true, openWorldHint: true },
+    async run(a, s, signal) {
+      const sb = await s.box(str(a, "sandbox_id") ?? "");
+      const d = await sb.resume({ ...(num(a, "timeout_seconds") !== undefined ? { timeoutSeconds: num(a, "timeout_seconds") } : {}), signal });
+      s.made.add(sb.id); // ended when this server stops, unless paused again
+      return `${describe(d)}\nIt carried on where it was paused.`;
     },
   },
   {
@@ -527,6 +752,33 @@ class Session {
   }
 }
 
+/** Waits up to ms for a template's newest version to finish building: the template as it then is. */
+async function waitForBuild(sdk: Sandboxes, t: YourTemplate, ms: number, signal: AbortSignal): Promise<YourTemplate> {
+  const deadline = Date.now() + ms;
+  while (t.latest.state === "building" && Date.now() + BUILD_POLL_MS <= deadline) {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, BUILD_POLL_MS);
+      signal.addEventListener("abort", () => (clearTimeout(timer), reject(signal.reason)), { once: true });
+    });
+    t = await sdk.getTemplate(t.name);
+  }
+  if (t.latest.state === "failed" && t.log === undefined) t = await sdk.getTemplate(t.name);
+  return t;
+}
+
+function describeTemplate(t: YourTemplate): string {
+  const l = t.latest;
+  const lines = [`Template ${t.name} (FROM ${t.image}, ${t.memory_mb} MB, ${t.cpus} CPU${t.cpus === 1 ? "" : "s"}):`];
+  if (l.state === "building") {
+    const step = l.progress ? ` (${l.progress.step}${l.progress.percent !== undefined ? `, ${l.progress.percent}%` : ""}${l.progress.detail ? `: ${l.progress.detail}` : ""})` : "";
+    lines.push(`its version ${l.version} is still building${step}. Call sandbox_templates with name ${t.name} and wait_seconds to wait for it.`);
+  } else if (l.state === "ready") lines.push(`its version ${l.version} is built. Start sandboxes from it with sandbox_create's template ${t.name}.`);
+  else lines.push(`its version ${l.version} failed to build: ${l.error ?? "no reason given"}. Fix the Dockerfile and call sandbox_build_template again.`);
+  if (t.version && t.version !== l.version) lines.push(`Sandboxes start from its version ${t.version}, the newest that built.`);
+  if (l.state === "failed" && t.log) lines.push(`--- the end of its build's output ---\n${t.log.length > MAX_BUILD_LOG ? "[...]\n" + t.log.slice(-MAX_BUILD_LOG) : t.log}`);
+  return lines.join("\n");
+}
+
 /** Waits until it runs, up to ms: false if it still starts. Throws if it failed or ended. */
 async function waitFor(sb: Sandbox, ms: number, signal: AbortSignal): Promise<boolean> {
   try {
@@ -538,6 +790,14 @@ async function waitFor(sb: Sandbox, ms: number, signal: AbortSignal): Promise<bo
   }
 }
 
+function describeVolume(v: SandboxVolume): string {
+  const used = v.last_used_at ? `, last used ${v.last_used_at}` : "";
+  const state =
+    v.state === "in_use" ? `in the sandbox ${v.sandbox}` : v.state === "new" ? "new: empty, no sandbox has had it yet" : `ready, with what sandboxes wrote to it${used}`;
+  const copied = v.copied_at ? `. Newest copy off its machine: ${v.copied_at}` : "";
+  return `- ${v.name} (${v.size_gb} GB): ${state}${copied}${v.unavailable ? `. Not usable now: ${v.unavailable}` : ""}`;
+}
+
 function describe(d: SandboxData): string {
   const what = `${d.template === "custom" ? d.image : d.template}, ${d.memory_mb} MB, ${d.cpus} CPU${d.cpus === 1 ? "" : "s"}`;
   const lines = [`Sandbox ${d.id} (${what}) is ${d.state}.`];
@@ -546,8 +806,28 @@ function describe(d: SandboxData): string {
     const left = Math.max(0, Math.round((Date.parse(d.expires_at) - Date.now()) / 1000));
     lines.push(`It ends in ${left >= 120 ? `${Math.round(left / 60)} minutes` : `${left} seconds`} unless its time is changed.`);
   }
-  if (d.state === "ended") lines.push(d.end_reason === "timeout" ? "Its time ran out." : "It was ended.");
+  if (d.state === "pausing") lines.push("Its machine is saving it.");
+  if (d.state === "paused") {
+    const saved = d.paused_mb ? ` (${d.paused_mb} MB of memory saved)` : "";
+    lines.push(`It is paused${saved}: sandbox_resume carries on where it was.${d.expires_at ? ` It ends ${d.expires_at} unless it is resumed.` : ""}`);
+  }
+  if (d.state === "ended")
+    lines.push(
+      d.end_reason === "timeout" ? "Its time ran out." : d.end_reason === "paused_too_long" ? "It was paused for 7 days." : d.end_reason === "no_credits" ? "The account ran out of credits." : "It was ended.",
+    );
   if (d.error) lines.push(`Why: ${d.error}`);
+  if (d.previews?.length && d.state !== "ended" && d.state !== "failed")
+    lines.push(`Shared ports: ${d.previews.map((p) => `${p.port} at ${p.url}`).join(", ")}.`);
+  if (d.secrets?.length && d.state !== "ended" && d.state !== "failed")
+    lines.push(`API keys: ${d.secrets.join(", ")} (each variable holds a placeholder; calls to the key's websites carry the key).`);
+  if (d.volumes?.length && d.state !== "ended" && d.state !== "failed")
+    lines.push(`Volumes: ${d.volumes.map((v) => `${v.name} at ${v.path}`).join(", ")} (what it writes there is kept for later sandboxes).`);
+  if (d.on_machine_loss === "restart" && d.state !== "ended" && d.state !== "failed")
+    lines.push(
+      `If its machine goes offline it starts again on another one (from its template; its volumes as their newest copies left them).${d.restarts ? ` It has done so ${d.restarts} time${d.restarts === 1 ? "" : "s"}: what was in memory or outside its volumes then is gone.` : ""}`,
+    );
+  if (d.outgoing_address && d.state !== "ended" && d.state !== "failed")
+    lines.push(`Outgoing address: ${d.outgoing_address} (websites see its connections come from there).`);
   if (d.internet && (d.state === "running" || d.state === "starting")) {
     lines.push(d.internet.allow.includes("*") ? "It may reach every website." : `It may reach these websites: ${d.internet.allow.join(", ")}.`);
     if (d.internet.blocked?.length) lines.push(`Names its filter turned away lately (not in its list, or with only private addresses): ${d.internet.blocked.join(", ")}.`);
@@ -603,10 +883,13 @@ const HINTS: Record<string, string> = {
   unauthorized: "The sandbox key is wrong or was deleted: make a new one on the dashboard's Sandboxes page and set MESHLY_SANDBOX_KEY",
   not_found: "Check the sandbox's id with sandbox_list, or the path with sandbox_list_files",
   not_ready: "It is still starting: call sandbox_status with wait_seconds",
+  paused: "It is paused: resume it with sandbox_resume",
+  pausing: "Its machine is still saving it: try again in a moment",
+  not_supported: "Its machine can't pause sandboxes yet: end it with sandbox_end when you are done, or keep it running",
   gone: "This sandbox has ended and its files are gone: start a new one with sandbox_create",
   no_capacity: "No machine has room for it now: try again in a minute, or with less memory",
   unavailable: "No machine can run it now; if this goes on, the platform's admin has to look at the sandbox machines",
-  no_credits: "The account has no credits left",
+  no_credits: "Credits are added on the dashboard's Credits page",
   rate_limited: "Too many calls at once: wait a little and try again",
   too_large: "A file can be at most 100 MiB",
 };
@@ -615,7 +898,24 @@ function problem(e: unknown): string {
   if (e instanceof ToolError) return e.message;
   if (e instanceof SandboxError) {
     // No machine that gives sandboxes the internet: the message says so, and room is not the problem.
-    const hint = e.code === "no_capacity" && /internet/.test(e.message) ? undefined : HINTS[e.code];
+    // Short of credits: the message says how many it needs and what else would do (a shorter time
+    // limit, ending another sandbox); the hint gives the page that adds them.
+    const hint =
+      (e.code === "no_capacity" && /internet/.test(e.message)) || (e.code === "not_ready" && /template/.test(e.message))
+        ? undefined
+        : e.code === "conflict" && /building/.test(e.message)
+          ? "Wait for that build with sandbox_templates's name and wait_seconds"
+          : e.code === "conflict" && /in use by the sandbox/.test(e.message)
+            ? "End the sandbox that has it with sandbox_end (or wait for it), or use another volume"
+            : e.code === "invalid_request" && /no volume named/.test(e.message)
+              ? "Make it with sandbox_create_volume, or see the person's with sandbox_volumes"
+              : e.code === "gone" && /volume/.test(e.message)
+                ? "What it held is lost: make another with sandbox_create_volume"
+                : e.code === "no_capacity" && /volume/.test(e.message)
+                  ? undefined
+          : e.code === "no_credits" && e.addCreditsUrl
+            ? `Credits are added at ${e.addCreditsUrl}`
+            : HINTS[e.code];
     return `${e.message} (${e.code}${e.field ? `, ${e.field}` : ""})${hint ? `. ${hint}.` : ""}`;
   }
   if (e instanceof Error && (e.name === "AbortError" || e.name === "TimeoutError")) return "cancelled";

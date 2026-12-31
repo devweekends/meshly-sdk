@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meshly"
+dynamic = ["version"]
+description = "Throw-away Linux sandboxes for AI agents and scripts, on Meshly"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+dependencies = []
+keywords = ["sandbox", "microvm", "ai-agents", "code-execution"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: OS Independent",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Source = "https://github.com/devweekends/meshly-sdk"
+
+[tool.setuptools]
+packages = ["meshly"]
+
+[tool.setuptools.dynamic]
+version = { attr = "meshly._sandboxes.VERSION" }
+
+[tool.setuptools.package-data]
+meshly = ["py.typed"]

@@ -1,7 +1,7 @@
 // Starts the sandbox MCP server (server.ts) on stdin and stdout, for an AI
 // agent such as Claude Code. Node 22.18 or later runs it as it is:
 //
-//   claude mcp add meshly-sandboxes --env MESHLY_SANDBOX_KEY=sbk_... -- node /path/to/sdk/labs-js/mcp/main.ts
+//   claude mcp add meshly-sandboxes --env MESHLY_SANDBOX_KEY=sbk_... -- node /path/to/meshly-sdk/mcp/main.ts
 //
 // MESHLY_SANDBOX_KEY is a sandbox key from the dashboard's Sandboxes page.
 // MESHLY_SANDBOX_URL is the API's address, https://meshlycloud.com/sandbox/v1
