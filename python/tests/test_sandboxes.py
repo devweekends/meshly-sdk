@@ -184,6 +184,11 @@ class SandboxesTest(unittest.TestCase):
         with self.assertRaises(SandboxError) as cm:
             self.api.create(internet={"allow": ["bad name"]})
         self.assertEqual(cm.exception.field, "internet")
+        # Left out, the platform gives every website (decision 0081); False asks for none.
+        with self.api.create():
+            self.assertNotIn("internet", self.fake.creates[-1]["body"])
+        with self.api.create(internet=False):
+            self.assertIs(self.fake.creates[-1]["body"]["internet"], False)
 
     def test_gives_a_terminals_address_while_it_runs(self) -> None:
         sb = self.api.create(wait=False)
