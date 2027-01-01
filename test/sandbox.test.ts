@@ -235,6 +235,8 @@ describe("Sandboxes", () => {
     const none = await api.create({ template: "python" });
     assert.equal(none.data.internet, undefined, "none unless asked for");
     assert.equal("internet" in (fake.creates.at(-1)?.body ?? {}), false);
+    await api.create({ template: "python", internet: false });
+    assert.equal(fake.creates.at(-1)?.body.internet, false, "false asks for no internet (left out, the platform gives every website)");
     await sb.kill();
     await assert.rejects(sb.setInternet(["pypi.org"]), isError(410, "gone"));
   });

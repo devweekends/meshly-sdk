@@ -433,7 +433,7 @@ class Sandboxes:
         timeout_seconds: Optional[int] = None,
         on_timeout: Optional[str] = None,
         metadata: Optional[Mapping[str, str]] = None,
-        internet: Union[Iterable[str], Mapping[str, Iterable[str]], None] = None,
+        internet: Union[bool, Iterable[str], Mapping[str, Iterable[str]], None] = None,
         secrets: Optional[Iterable[str]] = None,
         fixed_address: bool = False,
         volumes: Optional[Mapping[str, str]] = None,
@@ -453,14 +453,16 @@ class Sandboxes:
         on_timeout is what its time running out does: "end" (the default), or
         "pause", so resume() carries on later (decision 0061).
         internet names the websites it may reach: "pypi.org", "*.github.com"
-        (its subdomains) or "*" for all; none by default. secrets names your
+        (its subdomains) or "*" for all; False (or []) for none. Left out, it
+        reaches every website (decision 0081). Its internet always leaves
+        from Meshly's gateway, never the machine it runs on; where no gateway
+        runs, one made without saying has none. secrets names your
         API keys (set_secret) its programs may use (decision 0063): each
         one's variable holds a placeholder, never the key, and its machine
         puts the key in its HTTPS calls to the key's websites, which it may
-        reach even when they aren't in internet. fixed_address=True sends its
-        internet out from its gateway's fixed address (outgoing_address),
-        wherever it runs, for an API that lets in only addresses it knows
-        (decision 0064); with the gateway out of reach it has no internet.
+        reach even when they aren't in internet. fixed_address=True makes sure
+        it has the internet from its gateway's fixed address (outgoing_address,
+        decision 0064), as every sandbox's is now, failing where none runs.
         volumes gives it your volumes (create_volume) by where it has them,
         {"/data": "my-project"}, at most 2: what it writes there is kept for
         the next sandbox made with them (decision 0066). A volume is in one
@@ -495,7 +497,9 @@ class Sandboxes:
             body["on_timeout"] = on_timeout
         if metadata is not None:
             body["metadata"] = dict(metadata)
-        if internet is not None:
+        if isinstance(internet, bool):
+            body["internet"] = internet
+        elif internet is not None:
             allow = internet.get("allow", ()) if isinstance(internet, Mapping) else internet
             body["internet"] = {"allow": [str(a) for a in allow]}
         if secrets is not None:
@@ -993,8 +997,8 @@ class Sandbox:
     def set_internet(self, allow: Iterable[str]) -> Dict[str, Any]:
         """Changes the websites it may reach, at once: names as create's
         internet, "*" for every website, or an empty list to cut it off. Giving
-        one the internet fails with conflict when its machine's owner doesn't
-        allow it: start a new sandbox with internet instead."""
+        one the internet fails with not_supported where no Meshly gateway runs,
+        and with conflict when its machine can't give it."""
         res = self._api._call(
             "POST", f"/sandboxes/{_q(self.id)}/internet", body={"allow": [str(a) for a in allow]}, retry="always"
         )

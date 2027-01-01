@@ -28,7 +28,7 @@ const INSTRUCTIONS = `Meshly sandboxes are throw-away Linux computers (microVMs)
 Start one with sandbox_create. The templates are python (Python 3.12 with numpy, pandas, matplotlib, seaborn, scipy, scikit-learn, requests, pillow, openpyxl, beautifulsoup4, sympy), node (Node.js 22 with npm, TypeScript, tsx), base (Ubuntu 24.04 with bash, Python 3, git, curl, jq, sqlite3) and browser (Chromium with Playwright for Python).
 For a project that needs its own setup, sandbox_build_template makes a template of the person's from a Dockerfile (once, taking minutes); sandboxes then start from it in a second with sandbox_create's template set to its name.
 Run shell commands with sandbox_exec, or a whole script with sandbox_run_code. Commands run as root in /work.
-A sandbox has no internet unless sandbox_create's internet names the websites it may reach: pypi.org, *.github.com (its subdomains) or * for every website. Change them on a running sandbox with sandbox_set_internet. Without them, pip install, npm install and downloads fail: use what its template has, or make a custom one with sandbox_create's image and packages (installed once, with internet, when the template is made).
+A sandbox reaches every website by default, through Meshly's gateway (websites see the gateway's address), on ports 80 and 443: pip install, npm install, git clone over https and downloads work. sandbox_create's internet can limit it to some websites (pypi.org, *.github.com for its subdomains) or, with [], take it away; sandbox_set_internet changes it on a running sandbox. If a sandbox says it has no internet, the platform has no gateway running yet: use what its template has, or make a custom one with sandbox_create's image and packages (installed once, with internet, when the template is made).
 For an API that needs a key (OpenAI, Anthropic, GitHub...), never ask for the key or put it in a sandbox: the person keeps it with Meshly (the dashboard's Sandboxes page), and sandbox_create's secrets names it. The sandbox's programs then find a placeholder in that variable (OPENAI_API_KEY, say), and their HTTPS calls to the key's websites carry the real key. sandbox_secrets lists the keys the person keeps.
 To see a web page, start a browser sandbox and call sandbox_screenshot with its address: a website the sandbox may reach, a server running in the sandbox (http://localhost:8000) or an HTML file in it. It answers the picture. To click, type or read a page, run a Playwright for Python script in the browser sandbox with sandbox_run_code.
 To show the person a website or app that runs in a sandbox, start its server in the background with its output going to a file (for example: nohup python3 -m http.server 8000 > /tmp/web.log 2>&1 &), then call sandbox_preview with its port: it answers a link anyone can open in a browser while the sandbox runs.
@@ -271,7 +271,7 @@ const TOOLS: Tool[] = [
     name: "sandbox_create",
     title: "Start a sandbox",
     description:
-      "Starts a new sandbox (a throw-away Linux microVM, with no internet unless internet names websites) and waits until it runs, usually about a second. " +
+      "Starts a new sandbox (a throw-away Linux microVM that reaches every website unless internet says otherwise) and waits until it runs, usually about a second. " +
       "Give template for a built-in one or one of the person's (sandbox_build_template), or image (and packages or build) for a custom one; a custom template's first start takes minutes, later ones a second. " +
       "Answers its id, which the other tools take.",
     properties: {
@@ -296,7 +296,7 @@ const TOOLS: Tool[] = [
         items: { type: "string" },
         description:
           "Websites it may reach, by name: pypi.org (that name only), *.github.com (its subdomains, not github.com itself) or * (every website); at most 100, no IP addresses. " +
-          "Default none: no internet. Only machines whose owner allows it give sandboxes the internet.",
+          "Default every website, through Meshly's gateway; [] for no internet.",
       },
       secrets: {
         type: "array",
@@ -307,7 +307,7 @@ const TOOLS: Tool[] = [
       fixed_address: {
         type: "boolean",
         description:
-          "Its internet leaves from one fixed address (its gateway's), wherever it runs: for an API or database that lets in only addresses it knows. The answer says the address. Default false.",
+          "Its internet leaves from one fixed address (its gateway's), wherever it runs. Every sandbox's does now; true only makes sure it has the internet, failing where no gateway runs. The answer says the address. Default false.",
       },
       volumes: {
         type: "object",
@@ -339,7 +339,7 @@ const TOOLS: Tool[] = [
           timeoutSeconds: num(a, "timeout_seconds") ?? DEFAULT_TIMEOUT,
           ...(str(a, "on_timeout") !== undefined ? { onTimeout: str(a, "on_timeout") as "end" | "pause" } : {}),
           metadata: { client: SERVER_NAME },
-          ...(Array.isArray(a.internet) && a.internet.length ? { internet: { allow: a.internet as string[] } } : {}),
+          ...(Array.isArray(a.internet) ? (a.internet.length ? { internet: { allow: a.internet as string[] } } : { internet: false }) : {}),
           ...(Array.isArray(a.secrets) && a.secrets.length ? { secrets: a.secrets as string[] } : {}),
           ...(a.fixed_address === true ? { fixedAddress: true } : {}),
           ...(a.volumes && typeof a.volumes === "object" && Object.keys(a.volumes).length ? { volumes: a.volumes as Record<string, string> } : {}),
@@ -622,7 +622,7 @@ const TOOLS: Tool[] = [
     title: "Change a sandbox's internet",
     description:
       "Changes the websites a running sandbox may reach, at once: names such as pypi.org, *.github.com (its subdomains, not github.com itself), or * for every website; [] cuts it off. " +
-      "Only a machine whose owner allows it gives sandboxes the internet: if this one doesn't, start a new sandbox with sandbox_create's internet.",
+      "The internet goes through Meshly's gateway: where none runs yet, giving it fails (not_supported).",
     properties: {
       sandbox_id: id,
       allow: { type: "array", items: { type: "string" }, description: "Every website it may reach from now on, by name; [] for none." },

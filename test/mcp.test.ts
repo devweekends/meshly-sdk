@@ -103,7 +103,7 @@ describe("the sandbox MCP server", () => {
     assert.equal(r.result.protocolVersion, "2025-06-18");
     assert.deepEqual(r.result.capabilities, { tools: { listChanged: false } });
     assert.equal(r.result.serverInfo.name, "meshly-sandboxes");
-    assert.match(r.result.instructions, /no internet/);
+    assert.match(r.result.instructions, /every website by default/);
     const newer = await c.call("initialize", { protocolVersion: "2099-01-01" });
     assert.equal(newer.result.protocolVersion, PROTOCOLS[0]);
     assert.deepEqual((await c.call("ping")).result, {});
@@ -237,7 +237,9 @@ describe("the sandbox MCP server", () => {
 
     const plain = await c.tool("sandbox_create", { template: "python", internet: [] });
     assert.match(plain.text, /It has no internet\./);
-    assert.equal("internet" in (fake.creates.at(-1)?.body ?? {}), false, "an empty list asks for none");
+    assert.equal(fake.creates.at(-1)?.body.internet, false, "an empty list asks for none");
+    await c.tool("sandbox_create", { template: "python" });
+    assert.equal("internet" in (fake.creates.at(-1)?.body ?? {}), false, "left out, the platform's default: every website");
     assert.match((await c.tool("sandbox_templates")).text, /- browser: Chromium with Playwright \(ubuntu:24\.04; 2048 MB and 2 CPUs unless asked otherwise\)/);
     await c.close();
   });

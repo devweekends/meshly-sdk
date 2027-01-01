@@ -14,8 +14,9 @@ export type SandboxTemplateName = "base" | "python" | "node" | "browser" | (stri
 export type SandboxState = "starting" | "running" | "pausing" | "paused" | "ended" | "failed";
 
 /**
- * The websites a sandbox may reach (decision 0049). A sandbox has no internet
- * unless it is given some, and only on a machine whose owner allows it.
+ * The websites a sandbox may reach (decision 0049). A sandbox has every
+ * website unless it says otherwise (decision 0081), and its internet always
+ * leaves from Meshly's gateway, never from the machine it runs on.
  */
 export interface SandboxInternet {
   /**
@@ -231,8 +232,13 @@ export interface CreateSandboxRequest {
    */
   onTimeout?: "end" | "pause";
   metadata?: Record<string, string>;
-  /** The websites it may reach. Default none: no internet. */
-  internet?: SandboxInternet;
+  /**
+   * The websites it may reach. Default every website, through Meshly's
+   * gateway (decision 0081); false: no internet. Where no gateway runs, one
+   * made without saying starts with none, and one that lists websites fails
+   * with not_supported.
+   */
+  internet?: SandboxInternet | boolean;
   /**
    * Names of your API keys (sandboxes.secrets.set()) its programs may use
    * (decision 0063). Each one's variable holds a placeholder, never the key;
@@ -242,9 +248,9 @@ export interface CreateSandboxRequest {
   secrets?: string[];
   /**
    * Its internet leaves from its gateway's fixed address (data.outgoing_address),
-   * wherever it runs, never its machine's (decision 0064): for an API that
-   * allows only known addresses. With the gateway out of reach it has no
-   * internet. Fails with not_supported where the platform has no gateway.
+   * wherever it runs, never its machine's (decision 0064). Every sandbox's
+   * does now (decision 0081), so this only makes sure it has the internet.
+   * Fails with not_supported where the platform has no gateway.
    */
   fixedAddress?: boolean;
   /**
@@ -509,7 +515,8 @@ export class Sandboxes {
     if (request.timeoutSeconds !== undefined) body.timeout_seconds = request.timeoutSeconds;
     if (request.onTimeout !== undefined) body.on_timeout = request.onTimeout;
     if (request.metadata !== undefined) body.metadata = request.metadata;
-    if (request.internet !== undefined) body.internet = { allow: request.internet.allow };
+    if (typeof request.internet === "boolean") body.internet = request.internet;
+    else if (request.internet !== undefined) body.internet = { allow: request.internet.allow };
     if (request.secrets !== undefined) body.secrets = request.secrets;
     if (request.fixedAddress) body.fixed_address = true;
     if (request.volumes !== undefined) body.volumes = Object.entries(request.volumes).map(([path, name]) => ({ name, path }));
@@ -868,8 +875,9 @@ export class Sandbox {
   /**
    * Changes the websites it may reach, at once: names as in
    * SandboxInternet, "*" for every website, or an empty list to cut it off.
-   * Giving one the internet fails with conflict when its machine's owner
-   * doesn't allow it: start a new sandbox with internet instead.
+   * Giving one the internet fails with not_supported where no Meshly gateway
+   * runs, and with conflict when its machine can't give it: start a new
+   * sandbox instead.
    */
   async setInternet(allow: string[]): Promise<SandboxData> {
     const res = await this.#api.call({
